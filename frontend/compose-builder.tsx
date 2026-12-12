@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { Button, Icon, Notice } from "@panasms/ui";
+import { useId, useState } from "react";
+import { Modal } from "./container-dialog";
+import { Button, Icon, Notice, FolderPicker } from "@panasms/ui";
 import { translator } from "@panasms/i18n";
-import { mdiPlus, mdiDeleteOutline } from "@mdi/js";
+import { mdiFolderOpenOutline, mdiPlus, mdiDeleteOutline } from "@mdi/js";
 import {
   inherited,
   nodeAt,
@@ -12,6 +13,50 @@ import {
 import { isAlias } from "yaml";
 const t = translator("containers");
 type Model = ReturnType<typeof parseCompose>;
+export function HostPath({
+  label,
+  value,
+  change,
+}: {
+  label: string;
+  value: string;
+  change: (path: string) => void;
+}) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="compose-host-path">
+      <label htmlFor={id}>{label}</label>
+      <div className="compose-line">
+        <input
+          id={id}
+          value={value}
+          onChange={(event) => change(event.target.value)}
+        />
+        <Button
+          type="button"
+          title={t("choose")}
+          aria-label={t("choose") + " · " + label}
+          onClick={() => setOpen(true)}
+        >
+          <Icon path={mdiFolderOpenOutline} />
+        </Button>
+      </div>
+      {open && (
+        <Modal title={label} close={() => setOpen(false)}>
+          <FolderPicker
+            policy="share"
+            onChoose={(path) => {
+              change(path);
+              setOpen(false);
+            }}
+          />
+        </Modal>
+      )}
+    </div>
+  );
+}
+
 function AddName({
   label,
   add,
@@ -20,26 +65,45 @@ function AddName({
   add: (name: string) => boolean;
 }) {
   const [value, set] = useState("");
+  const id = useId();
+  const [touched, setTouched] = useState(false);
+  const reserved = ["__proto__", "constructor", "prototype"].includes(value);
+  const valid = !reserved && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value);
+  const invalid = touched && !!value && !valid;
   return (
-    <div className="compose-line">
-      <input
-        aria-label={label}
-        placeholder={label}
-        value={value}
-        onChange={(e) => set(e.target.value)}
-      />
-      <Button
-        title={label}
-        disabled={
-          !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value) ||
-          ["__proto__", "constructor", "prototype"].includes(value)
-        }
-        onClick={() => {
-          if (add(value)) set("");
-        }}
-      >
-        <Icon path={mdiPlus} />
-      </Button>
+    <div className="compose-add-name">
+      <label htmlFor={id}>{label}</label>
+      <div className="compose-line">
+        <input
+          id={id}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? id + "-error" : id + "-hint"}
+          value={value}
+          onBlur={() => setTouched(!!value && !valid)}
+          onChange={(e) => {
+            set(e.target.value);
+            setTouched(false);
+          }}
+        />
+        <Button
+          title={label}
+          disabled={!valid}
+          onClick={() => {
+            if (add(value)) set("");
+          }}
+        >
+          <Icon path={mdiPlus} />
+        </Button>
+      </div>
+      {invalid ? (
+        <small id={id + "-error"} role="alert" className="error-text">
+          {t(reserved ? "composeReservedName" : "composeNameRule")}
+        </small>
+      ) : (
+        <small className="muted" id={id + "-hint"}>
+          {t("composeNameRule")}
+        </small>
+      )}
     </div>
   );
 }
@@ -238,6 +302,12 @@ export function Builder({
                         )}
                       </select>
                     </label>
+                  ) : value.type === "bind" ? (
+                    <HostPath
+                      label={t("composeSource")}
+                      value={String(value.source ?? "")}
+                      change={(v) => update("source", v)}
+                    />
                   ) : (
                     field("composeSource", value.source, (v) =>
                       update("source", v),

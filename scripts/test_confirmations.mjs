@@ -47,7 +47,6 @@ try {
             viewport: { width, height: 900 },
           });
           const requests = [];
-          const testCompose = theme === "dark" && material === "solid";
           let phase = "running";
           const errors = [];
           const seenRequests = [];
@@ -56,6 +55,7 @@ try {
             theme === "light" &&
             material === "solid" &&
             width === 1440;
+          const testCompose = !representative;
           page.on("pageerror", (error) => errors.push(error.message));
           page.on("request", (request) => seenRequests.push(request.url()));
           await page.route(
@@ -127,7 +127,8 @@ try {
               if (endpoint === "project")
                 return route.fulfill({
                   json: {
-                    source: "services:\n  web:\n    image: nginx:alpine\n",
+                    source:
+                      "services:\n  web:\n    image: nginx:alpine\n    volumes:\n      - ./data:/data:ro\n      - cache:/cache\nvolumes:\n  cache: {}\n",
                     env: "",
                     directory: "",
                     revision: "fixture",
@@ -166,6 +167,14 @@ try {
               }
               return route.fulfill({ json: {} });
             },
+          );
+          await page.route("**/api/v1/manage**", (route) =>
+            route.fulfill({
+              json: {
+                roots: [{ name: "Fixture", path: "/fixture" }],
+                folders: [],
+              },
+            }),
           );
           await page.goto(
             `${base}/tests/bespoke-confirmations.html?module=containers&lang=${lang}&theme=${theme}&material=${material}`,
@@ -378,6 +387,78 @@ try {
             const button = (name) =>
               page.getByRole("button", { name, exact: true });
             await button(t.edit + " · example").press("Enter");
+            await button(t.composeBuilder).press("Enter");
+            await page
+              .getByText(t.composeResources, { exact: true })
+              .press("Enter");
+            for (const label of [
+              t.composeAddService,
+              t.composeAddNetwork,
+              t.composeAddVolume,
+            ]) {
+              const input = page.getByRole("textbox", {
+                name: label,
+                exact: true,
+              });
+              await input.fill("bad name");
+              await expect(input).not.toHaveAttribute("aria-invalid", "true");
+              await input.press("Tab");
+              await expect(input).toHaveAttribute("aria-invalid", "true");
+              await expect(input).toHaveAccessibleDescription(
+                t.composeNameRule,
+              );
+              await expect(
+                page.getByText(label, { exact: true }),
+              ).toBeVisible();
+              await input.fill("constructor");
+              await input.press("Tab");
+              await expect(button(label)).toBeDisabled();
+              await expect(input).toHaveAttribute("aria-invalid", "true");
+              await expect(input).toHaveAccessibleDescription(
+                t.composeReservedName,
+              );
+              await input.fill("ok-name");
+              await expect(input).not.toHaveAttribute("aria-invalid", "true");
+              await expect(button(label)).toBeEnabled();
+            }
+            const bind = page.getByRole("textbox", {
+              name: t.composeSource,
+              exact: true,
+            });
+            await expect(bind).toHaveValue("./data");
+            await expect(
+              page.getByRole("combobox", {
+                name: t.composeSource,
+                exact: true,
+              }),
+            ).toHaveValue("cache");
+            await page
+              .getByText(t.composeContext, { exact: true })
+              .press("Enter");
+            for (const field of [
+              bind,
+              page.getByRole("textbox", {
+                name: t.composeDirectory,
+                exact: true,
+              }),
+            ]) {
+              const picker = field.locator("..").getByRole("button");
+              await picker.press("Enter");
+              await dialog
+                .locator(".folder-picker-list button")
+                .first()
+                .press("Enter");
+              await expect(
+                dialog.locator(".folder-picker-footer button"),
+              ).toBeEnabled();
+              await dialog
+                .locator(".folder-picker-footer button")
+                .press("Enter");
+              await expect(dialog).toHaveCount(0);
+              await expect(field).toHaveValue("/fixture");
+              await expect(picker).toBeFocused();
+            }
+            await bind.fill("../data");
             await button(t.composeCheck).press("Enter");
             await button(t.composeApply).press("Enter");
             const status = page.locator(".compose-editor [role=status]").last();
@@ -391,6 +472,9 @@ try {
             );
             assert.match(requests[0].id, /^[a-f0-9]{32}$/);
             assert.equal(requests[0].action, "project.apply");
+            assert.equal(requests[0].directory, "/fixture");
+            assert.ok(requests[0].compose.includes("../data"));
+            assert.ok(requests[0].compose.includes("cache:/cache"));
             phase = "succeeded";
             await expect(page.locator(".container-collection h2")).toHaveText(
               "example",

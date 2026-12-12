@@ -218,6 +218,8 @@
   "composeService": "Сервис",
   "composeMode": "Режим редактора",
   "composeBuilder": "Конструктор",
+  "composeNameRule": "Начните с латинской буквы или цифры. Далее можно также использовать точку, дефис и подчёркивание.",
+  "composeReservedName": "Это имя зарезервировано. Выберите другое.",
   "composeAddService": "Добавить сервис",
   "composeEditYaml": "Изменить в YAML",
   "composeOverride": "Переопределить для этого сервиса",
