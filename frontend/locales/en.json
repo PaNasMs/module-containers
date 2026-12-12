@@ -218,6 +218,8 @@
   "composeService": "Service",
   "composeMode": "Editor mode",
   "composeBuilder": "Builder",
+  "composeNameRule": "Start with an English letter or digit. You can also use dots, hyphens and underscores after it.",
+  "composeReservedName": "This name is reserved. Choose another name.",
   "composeAddService": "Add service",
   "composeEditYaml": "Edit in YAML",
   "composeOverride": "Override for this service",

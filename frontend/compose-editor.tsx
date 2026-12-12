@@ -7,7 +7,7 @@ import { request } from "@panasms/client";
 import { translator } from "@panasms/i18n";
 import { mdiArrowLeft, mdiFolderOpenOutline, mdiPlay, mdiCheck } from "@mdi/js";
 import { Modal } from "./container-dialog";
-import { Builder } from "./compose-builder";
+import { Builder, HostPath } from "./compose-builder";
 import { ComposeCode } from "./compose-code";
 import { parseCompose } from "./compose-model";
 const tr = translator("containers");
@@ -420,13 +420,11 @@ function Editor({
         )}
         <details>
           <summary>{tr("composeContext")}</summary>
-          <label>
-            {tr("composeDirectory")}
-            <input
-              value={draft.directory}
-              onChange={(e) => edit({ directory: e.target.value })}
-            />
-          </label>
+          <HostPath
+            label={tr("composeDirectory")}
+            value={draft.directory}
+            change={(directory) => edit({ directory })}
+          />
           <details>
             <summary>{tr("composeEnv")}</summary>
             <textarea
