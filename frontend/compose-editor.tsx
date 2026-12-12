@@ -232,7 +232,7 @@ function Editor({
     (i) => !["missing", "compatible"].includes(i.status),
   );
   async function apply() {
-    if (!plan || busy) return;
+    if (!plan || busy || job) return;
     setBusy(true);
     setError("");
     if (!op.current)
@@ -240,13 +240,13 @@ function Editor({
         v.toString(16).padStart(2, "0"),
       ).join("");
     try {
-      await api("action", {
+      const accepted = await api<{ id: string }>("action", {
         ...body,
         action: "project.apply",
         plan: plan.token,
         id: op.current,
       });
-      setJob(op.current);
+      setJob(accepted.id || op.current);
       void cache.invalidateQueries({ queryKey: ["containers", "jobs"] });
     } catch (e) {
       setError((e as Error).message);
@@ -267,11 +267,16 @@ function Editor({
         }[]
       >("jobs"),
     enabled: !!job,
+    retry: false,
+    networkMode: "always",
+    refetchOnReconnect: true,
     refetchInterval: job ? 1500 : false,
   });
   const result = jobs.data?.find((j) => j.id === job && j.target === target);
+  // A failed refetch can retain the previous running snapshot.
+  const unknown = jobs.isError || jobs.isPaused;
   useEffect(() => {
-    if (!job) return;
+    if (!job || unknown) return;
     if (!result) {
       if (jobs.data && !jobs.isFetching && jobs.isFetchedAfterMount) {
         setJob("");
@@ -299,7 +304,7 @@ function Editor({
         })
         .catch(() => {});
     }
-  }, [result?.status, job, jobs.data, jobs.isFetching]);
+  }, [result?.status, job, jobs.data, jobs.isFetching, unknown]);
   return (
     <section className="compose-editor">
       <div className="compose-line">
@@ -434,7 +439,6 @@ function Editor({
         </details>
       </fieldset>
       {error && <Notice error>{error}</Notice>}
-      {jobs.error && <Notice error>{jobs.error.message}</Notice>}
       {plan && (
         <section className="compose-plan">
           <h3>{tr("composePlan")}</h3>
@@ -460,7 +464,15 @@ function Editor({
       )}
       <div className="compose-line">
         {job ? (
-          <p role="status">{tr("composeRunning")}</p>
+          <p role="status">
+            {unknown
+              ? tr("composeUnknown")
+              : result?.status === "running"
+                ? tr("composeRunning")
+                : result?.status === "queued"
+                  ? tr("composeQueued")
+                  : tr("composeChecking")}
+          </p>
         ) : (
           <>
             {!plan ? (

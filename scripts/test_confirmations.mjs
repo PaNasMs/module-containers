@@ -47,6 +47,8 @@ try {
             viewport: { width, height: 900 },
           });
           const requests = [];
+          const testCompose = theme === "dark" && material === "solid";
+          let phase = "running";
           const errors = [];
           const seenRequests = [];
           const representative =
@@ -113,16 +115,53 @@ try {
                         Ports: [],
                       },
                     ],
-                    projects: [],
+                    projects: testCompose
+                      ? [{ name: "example", editor: "compose" }]
+                      : [],
                     images: [],
                     networks: [],
                     volumes: [{ Name: "fixture-volume", Driver: "local" }],
                     migration: null,
                   },
                 });
-              if (endpoint === "jobs") return route.fulfill({ json: [] });
+              if (endpoint === "project")
+                return route.fulfill({
+                  json: {
+                    source: "services:\n  web:\n    image: nginx:alpine\n",
+                    env: "",
+                    directory: "",
+                    revision: "fixture",
+                  },
+                });
+              if (endpoint === "check")
+                return route.fulfill({
+                  json: { images: [], services: [], token: "fixture-plan" },
+                });
+              if (endpoint === "jobs") {
+                if (!testCompose || !requests.length)
+                  return route.fulfill({ json: [] });
+                if (phase === "offline")
+                  return route.fulfill({
+                    status: 503,
+                    json: { error: "Polling unavailable" },
+                  });
+                const job = {
+                  target: "example",
+                  action: "project.apply",
+                  id: requests[0].id,
+                  status: phase,
+                };
+                return route.fulfill({
+                  json: [{ ...job, id: "another", status: "succeeded" }, job],
+                });
+              }
               if (endpoint === "action") {
                 requests.push(route.request().postDataJSON());
+                if (testCompose)
+                  return route.fulfill({
+                    status: 202,
+                    json: { id: requests[0].id },
+                  });
                 return route.fulfill({ json: {} });
               }
               return route.fulfill({ json: {} });
@@ -333,6 +372,33 @@ try {
               requests,
               [],
               "cancelling container removal must not call the action endpoint",
+            );
+          }
+          if (testCompose) {
+            const button = (name) =>
+              page.getByRole("button", { name, exact: true });
+            await button(t.edit + " · example").press("Enter");
+            await button(t.composeCheck).press("Enter");
+            await button(t.composeApply).press("Enter");
+            const status = page.locator(".compose-editor [role=status]").last();
+            await expect(status).toHaveText(t.composeRunning);
+            phase = "offline";
+            await expect(status).toHaveText(t.composeUnknown);
+            await expect(button(t.composeApply)).toHaveCount(0);
+            await expect(page.locator(".compose-fields")).toHaveJSProperty(
+              "disabled",
+              true,
+            );
+            assert.match(requests[0].id, /^[a-f0-9]{32}$/);
+            assert.equal(requests[0].action, "project.apply");
+            phase = "succeeded";
+            await expect(page.locator(".container-collection h2")).toHaveText(
+              "example",
+            );
+            assert.equal(
+              requests.length,
+              1,
+              "recovery must only poll the accepted job",
             );
           }
           assert.deepEqual(
