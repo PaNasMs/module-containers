@@ -66,6 +66,7 @@
   "accepted": "Operation started in the background",
   "done": "Operation completed",
   "failed": "Failed",
+  "queued": "Queued",
   "running": "Running",
   "exited": "Stopped",
   "created": "Created",

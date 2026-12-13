@@ -36,7 +36,7 @@ import {
   SectionNav,
 } from "@panasms/ui";
 import { request } from "@panasms/client";
-import { registerModule } from "@panasms/runtime";
+import { registerModule, type BackgroundIndicatorProps } from "@panasms/runtime";
 import { registerTranslations, registerServerMessages, translator } from "@panasms/i18n";
 import en from "./locales/en.json";
 import ru from "./locales/ru.json";
@@ -185,7 +185,7 @@ function ActionIcon({
     </Button>
   );
 }
-function Background() {
+function Background({ reportActivity }: BackgroundIndicatorProps) {
   const q = useQueryClient();
   const jobs = useJobs();
   const previous = useRef<Record<string, string> | null>(null);
@@ -232,6 +232,12 @@ function Background() {
       jobs.data.map((j) => [j.id, j.status]),
     );
   }, [jobs.data]);
+  useEffect(() => {
+    reportActivity?.((jobs.data ?? [])
+      .filter((job) => job.status === "running" || job.status === "queued")
+      .map((job) => ({ id: job.id })));
+  }, [jobs.data, reportActivity]);
+  if (reportActivity) return null;
   const active = jobs.data?.find((j) => j.status === "running");
   if (!active) return null;
   return (
