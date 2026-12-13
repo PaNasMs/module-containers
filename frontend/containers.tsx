@@ -288,7 +288,7 @@ function TaskContribution() {
   if (!jobs.data?.length) return null;
   return (
     <section className="containers-module">
-      <h3>{tr("title")}</h3>
+      <h3><Link to="/containers/tasks">{tr("title")}</Link></h3>
       <Tasks />
     </section>
   );
