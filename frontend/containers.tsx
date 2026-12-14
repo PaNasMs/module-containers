@@ -542,7 +542,8 @@ function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{
   const own=(p:PortDraft)=>!!initial&&imageLocked&&initial.ports.some(o=>o.host===p.host&&o.published===p.published&&o.protocol===p.protocol);
   const busyPort=(i:number)=>probe?.key===probeKey&&probe.rows[i]&&!probe.rows[i].free&&!own(ports[i])?probe.rows[i]:undefined;
   const validCPU=cpu===""||(/^\d+$/.test(cpu)&&+cpu>=1&&+cpu<=102400);
-  const validMemory=memory===""||(/^\d+$/.test(memory)&&+memory>=6&&+memory<=1048576);
+  const originalMemory=imageLocked&&initial?.image===selected&&Number.isFinite(initial.memoryMiB)&&memory===String(initial.memoryMiB);
+  const validMemory=memory===""||originalMemory||(/^\d+$/.test(memory)&&+memory>=6&&+memory<=1048576);
   const valid=validCPU&&validMemory&&!!config && config.id===selected && config.platformCheck.status==="compatible" &&
     ports.every(p=>p.container>=1&&p.container<=65535&&p.published>=1&&p.published<=65535) &&
     env.every(e=>!!e.key&&!e.key.includes("=")) && new Set(env.map(e=>e.key)).size===env.length &&
@@ -948,7 +949,7 @@ function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:
 function ContainerConfiguration({container}:{container:Container}) {
   const project=container.Labels["com.docker.compose.project"];
   const service=container.Labels["com.docker.compose.service"];
-  const saved=useQuery({queryKey:["containers","project-form",project],queryFn:()=>api<{compose:string;workspace:boolean}>("project?id="+encodeURIComponent(project)),staleTime:Infinity});
+  const saved=useQuery({queryKey:["containers","project-form",project],queryFn:()=>api<{compose:string;workspace:boolean}>("project?id="+encodeURIComponent(project)),staleTime:Infinity,gcTime:0});
   const [draft,setDraft]=useState<Action|null>(null);
   const baseline=useRef<string|null>(null);
   const acceptDraft=(value:Action|null)=>{if(value&&baseline.current===null)baseline.current=JSON.stringify(value);setDraft(value)};
@@ -999,6 +1000,7 @@ function ContainerConfiguration({container}:{container:Container}) {
       }
       await api("action",{action:"project.save",target:project,displayName:project,compose:JSON.stringify(next).replace(/\$/g,"$$$$"),id:operationID()});
       baseline.current=JSON.stringify(draft);toast(tr("accepted"));void q.invalidateQueries({queryKey:jobsKey});
+      void q.invalidateQueries({queryKey:["containers","project-form",project],refetchType:"none"});
     }catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
   }
   return <div className="containers-form container-config-form">

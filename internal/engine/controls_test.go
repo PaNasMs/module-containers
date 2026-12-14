@@ -96,6 +96,34 @@ func TestRegistryScopeRotationAndRevocation(t *testing.T) {
 	}
 	done()
 }
+func TestRegistryCancelsLeaseOnWriteError(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		v := testVault(t)
+		ctx := context.Background()
+		form := registryForm{Host: "registry.example", Username: "test", Password: "fixture-only"}
+		if err := v.change(ctx, form, false); err != nil {
+			t.Fatal(err)
+		}
+		items, err := v.list()
+		if err != nil || len(items) != 1 {
+			t.Fatal(err)
+		}
+		req, _, done, err := v.authorize(ctx, form.Host+"/image")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
+		if err := os.Mkdir(v.path+".tmp", 0700); err != nil {
+			t.Fatal(err)
+		}
+		form.Revision = items[0].Revision
+		form.Password = "replacement"
+		if err := v.change(ctx, form, remove); err == nil || req.Err() == nil {
+			t.Fatal("request still active after write error", remove, err)
+		}
+	}
+}
+
 func TestAuthenticatedPullAndPreflight(t *testing.T) {
 	v := testVault(t)
 	ctx := context.Background()
