@@ -151,7 +151,11 @@ licenses or are distributed under the Apache 2.0 license.
 The MIT license applies to all non-font and non-icon files.
 
 
-Apache License 2.0 (icon license text)
+github.com/distribution/reference v0.6.0 and github.com/opencontainers/go-digest v1.0.0
+https://github.com/distribution/reference
+https://github.com/opencontainers/go-digest
+
+Apache License 2.0 (icons and Go reference libraries)
 https://www.apache.org/licenses/LICENSE-2.0
 ------------------------------------------------------------
 

@@ -60,7 +60,7 @@ func (d *Docker) HostPlatform(ctx context.Context) (Platform, error) {
 	err := d.Call(ctx, "GET", "/info", nil, &info)
 	return Platform{OS: info.OSType, Architecture: archName(info.Architecture)}, err
 }
-func (d *Docker) RemotePlatform(ctx context.Context, reference string) (PlatformCheck, error) {
+func (d *Docker) remotePlatform(ctx context.Context, reference, header string) (PlatformCheck, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	result := PlatformCheck{Status: "unknown", Platforms: []Platform{}}
@@ -70,7 +70,7 @@ func (d *Docker) RemotePlatform(ctx context.Context, reference string) (Platform
 	}
 	result.Host = host
 	var manifest struct{ Platforms []Platform }
-	err = d.Call(ctx, "GET", "/distribution/"+url.PathEscape(reference)+"/json", nil, &manifest)
+	err = d.call(ctx, "GET", "/distribution/"+url.PathEscape(reference)+"/json", nil, &manifest, header)
 	if err != nil {
 		return result, err
 	}

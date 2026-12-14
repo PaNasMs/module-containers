@@ -37,6 +37,7 @@ type Job struct {
 	Digest      string    `json:"-"`
 }
 type Engine struct {
+	registry    *registryVault
 	root        string
 	docker      *Docker
 	mu          sync.Mutex
@@ -49,7 +50,7 @@ func Open(root string) (*Engine, error) {
 	if err := os.MkdirAll(filepath.Join(root, "projects"), 0700); err != nil {
 		return nil, err
 	}
-	e := &Engine{root: root, docker: NewDocker(), jobs: []Job{}, subscribers: map[chan struct{}]bool{}}
+	e := &Engine{root: root, registry: newRegistryVault(root), docker: NewDocker(), jobs: []Job{}, subscribers: map[chan struct{}]bool{}}
 	raw, err := os.ReadFile(filepath.Join(root, "jobs.json"))
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -140,6 +141,8 @@ var searchRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_/-]*$`)
 var hashRE = regexp.MustCompile(`^(sha256:)?[a-f0-9]{12,64}$`)
 
 type Action struct {
+	CPU            int               `json:"cpuPercent"`
+	Memory         int               `json:"memoryMiB"`
 	Directory      string            `json:"directory"`
 	Revision       string            `json:"revision"`
 	Plan           string            `json:"plan"`
@@ -180,6 +183,31 @@ func (e *Engine) Handler(allowed map[string]bool) http.Handler {
 		}
 		ctx := r.Context()
 		switch {
+		case r.URL.Path == "/console" && r.Method == "POST":
+			e.console(w, r)
+		case r.URL.Path == "/registries" && r.Method == "GET":
+			list, err := e.registry.list()
+			if err != nil {
+				failure(w, 503, err)
+				return
+			}
+			output(w, 200, list)
+		case (r.URL.Path == "/registries/save" || r.URL.Path == "/registries/remove") && r.Method == "POST":
+			var form registryForm
+			if !decode(w, r, &form) {
+				return
+			}
+			release, err := maintenance.Acquire()
+			if err != nil {
+				failure(w, 409, err)
+				return
+			}
+			defer release()
+			if err := e.registry.change(ctx, form, r.URL.Path == "/registries/remove"); err != nil {
+				failure(w, 409, err)
+				return
+			}
+			output(w, 200, map[string]bool{"ok": true})
 		case r.URL.Path == "/events" && r.Method == "GET":
 			e.events(w, r)
 		case r.URL.Path == "/state" && r.Method == "GET":
@@ -203,7 +231,7 @@ func (e *Engine) Handler(allowed map[string]bool) http.Handler {
 				failure(w, 400, errors.New(msgImageReference))
 				return
 			}
-			result, err := e.docker.RemotePlatform(ctx, reference)
+			result, err := e.remotePlatform(ctx, reference)
 			if err != nil {
 				failure(w, 502, errors.New("Image platform could not be checked"))
 			} else {
@@ -724,8 +752,7 @@ func (e *Engine) execute(ctx context.Context, a Action) error {
 		if err := validImage(a.Image); err != nil {
 			return err
 		}
-		_, err := command(ctx, "", "docker", "pull", a.Image)
-		return err
+		return e.pull(ctx, a.Image, "")
 	case "container.start", "container.stop", "container.restart", "container.remove":
 		if !hashRE.MatchString(a.Target) {
 			return errors.New("Invalid container identifier")
@@ -978,6 +1005,15 @@ func imageCompose(a Action) ([]byte, error) {
 		return nil, err
 	}
 	s := map[string]any{"image": a.Image, "restart": "unless-stopped", "pull_policy": "never"}
+	if a.CPU < 0 || a.CPU > 102400 || a.Memory < 0 || a.Memory > 1048576 || a.Memory > 0 && a.Memory < 6 {
+		return nil, errors.New("Use 1–102400% CPU and 6–1048576 MiB of memory, or leave the limits blank.")
+	}
+	if a.CPU > 0 {
+		s["cpus"] = float64(a.CPU) / 100
+	}
+	if a.Memory > 0 {
+		s["mem_limit"] = int64(a.Memory) << 20
+	}
 	if a.WebPort > 0 {
 		found := false
 		for _, p := range a.Ports {

@@ -98,7 +98,7 @@ func (e *Engine) resolveProjectImages(ctx context.Context, job string, images []
 		if host.Variant != "" {
 			platform += "/" + host.Variant
 		}
-		if _, err := command(ctx, "", "docker", "pull", "--platform", platform, image.Reference); err != nil {
+		if err := e.pull(ctx, image.Reference, platform); err != nil {
 			return nil, fmt.Errorf("%s: %w", image.Reference, err)
 		}
 	}
@@ -132,7 +132,7 @@ func (e *Engine) checkProjectRegistries(ctx context.Context, job string, images 
 				continue
 			}
 			e.stage(job, "Checking registry: "+image.Reference)
-			remote, err := e.docker.RemotePlatform(ctx, image.Reference)
+			remote, err := e.remotePlatform(ctx, image.Reference)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", image.Reference, err))
 				continue

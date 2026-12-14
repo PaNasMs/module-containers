@@ -301,3 +301,27 @@
 .compose-code{min-width:0;border:1px solid var(--line);border-radius:var(--radius-md);overflow:hidden}
 .compose-code .cm-editor{min-height:18rem;max-height:62vh;text-align:left}.compose-code .cm-scroller{overflow:auto}
 .compose-plan div{padding-block:var(--space-2);border-top:1px solid var(--line)}.compose-plan small{display:block}.compose-plan span{overflow-wrap:anywhere}
+
+.containers-module .containers-registry {
+  display: flex;
+  gap: .5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-block: 1rem;
+  overflow-wrap: anywhere;
+}
+.container-shortcut.shortcut-link {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+.container-shortcut.shortcut-link > span:last-child {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
