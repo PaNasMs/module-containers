@@ -949,7 +949,7 @@ function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:
 function ContainerConfiguration({container}:{container:Container}) {
   const project=container.Labels["com.docker.compose.project"];
   const service=container.Labels["com.docker.compose.service"];
-  const saved=useQuery({queryKey:["containers","project-form",project],queryFn:()=>api<{compose:string;workspace:boolean}>("project?id="+encodeURIComponent(project)),staleTime:Infinity});
+  const saved=useQuery({queryKey:["containers","project-form",project],queryFn:()=>api<{compose:string;workspace:boolean}>("project?id="+encodeURIComponent(project)),staleTime:Infinity,gcTime:0});
   const [draft,setDraft]=useState<Action|null>(null);
   const baseline=useRef<string|null>(null);
   const acceptDraft=(value:Action|null)=>{if(value&&baseline.current===null)baseline.current=JSON.stringify(value);setDraft(value)};
