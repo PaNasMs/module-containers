@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,7 +23,15 @@ type projectDraft struct {
 	Env       string `json:"env"`
 	Directory string `json:"directory"`
 }
+type workspaceRevision struct {
+	projectDraft
+	ImageIDs   map[string]string `json:"imageIDs"`
+	ConfigHash string            `json:"configHash"`
+}
 type savedWorkspace struct {
+	Previous *workspaceRevision `json:"previous,omitempty"`
+	Pending  bool               `json:"pending,omitempty"`
+
 	ImageIDs map[string]string `json:"imageIDs,omitempty"`
 	projectDraft
 	Config map[string]any `json:"config"`
@@ -35,6 +44,8 @@ type servicePlan struct {
 	Change string   `json:"change"`
 }
 type projectPlan struct {
+	Rollback bool `json:"rollback"`
+
 	Images   []planImage   `json:"images"`
 	Services []servicePlan `json:"services"`
 	Token    string        `json:"token"`
@@ -119,9 +130,6 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 	if !nameRE.MatchString(a.Target) {
 		return w, plan, errors.New(msgProjectNameRule)
 	}
-	if err := checkSource(a.Compose, a.Env); err != nil {
-		return w, plan, err
-	}
 	dir := filepath.Join(e.root, "projects", a.Target)
 	previous, revision, err := readProject(dir)
 	if err != nil && !os.IsNotExist(err) {
@@ -129,6 +137,22 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 	}
 	if revision != a.Revision {
 		return w, plan, errors.New("Project changed. Reopen the editor and review your changes.")
+	}
+	if a.Refresh && (revision == "" || a.Rollback) {
+		return w, plan, errors.New("Only existing projects can refresh images")
+	}
+	if a.Rollback {
+		if previous.Previous == nil {
+			return w, plan, errors.New(msgNoPrevious)
+		}
+		restore := previous.Previous
+		a.Compose, a.Env, a.Directory = restore.Compose, restore.Env, restore.Directory
+		w.projectDraft = restore.projectDraft
+		w.ImageIDs = restore.ImageIDs
+		plan.Rollback = true
+	}
+	if err := checkSource(a.Compose, a.Env); err != nil {
+		return w, plan, err
 	}
 	var existing []Container
 	if err = e.docker.Call(ctx, "GET", "/containers/json?all=1", nil, &existing); err != nil {
@@ -184,6 +208,9 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 	if err = validateCompose(w.Config, info.DockerRootDir, e.root); err != nil {
 		return w, plan, err
 	}
+	if a.Rollback && previous.Previous.ConfigHash != fingerprint(w.Config) {
+		return w, plan, errors.New(msgRollbackChanged)
+	}
 	prior, _ := previous.Config["services"].(map[string]any)
 	services := w.Config["services"].(map[string]any)
 	var bindings []Binding
@@ -192,7 +219,7 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 		item := servicePlan{Name: name, Image: fmt.Sprint(svc["image"]), Change: "create"}
 		if old, ok := prior[name]; ok {
 			item.Change = "update"
-			if fingerprint(old) == fingerprint(svc) {
+			if fingerprint(old) == fingerprint(svc) && (!a.Rollback || w.ImageIDs[item.Image] == previous.ImageIDs[item.Image]) {
 				item.Change = "unchanged"
 			}
 		}
@@ -256,11 +283,30 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 		}
 	}
 	sort.Slice(plan.Services, func(i, j int) bool { return plan.Services[i].Name < plan.Services[j].Name })
+	if a.Rollback {
+		services, err = pinnedServices(services, w.ImageIDs)
+		if err != nil {
+			return w, plan, err
+		}
+	}
 	plan.Images, err = e.inspectProjectImages(ctx, services, Platform{OS: info.OSType, Architecture: archName(info.Architecture)})
 	if err != nil {
 		return w, plan, err
 	}
-	plan.Token = fingerprint([]any{w, a.Target, revision, plan.Images})
+	changed := map[string]bool{}
+	for i, image := range plan.Images {
+		refresh := a.Refresh && !strings.HasPrefix(image.Reference, "sha256:") && !strings.Contains(image.Reference, "@") && image.Status == "compatible"
+		if refresh {
+			plan.Images[i].Status = "refresh"
+		}
+		changed[image.Reference] = refresh || image.ID != previous.ImageIDs[image.Reference]
+	}
+	for i, service := range plan.Services {
+		if !a.Rollback && service.Change == "unchanged" && changed[service.Image] {
+			plan.Services[i].Change = "update"
+		}
+	}
+	plan.Token = fingerprint([]any{w, a.Target, revision, plan.Images, a.Rollback, a.Refresh})
 	return w, plan, nil
 }
 
@@ -273,19 +319,74 @@ func (e *Engine) applyProject(ctx context.Context, a Action) error {
 	if plan.Token != a.Plan {
 		return errors.New("The deployment plan changed. Check the project again.")
 	}
-	w.ImageIDs, err = e.resolveProjectImages(ctx, a.ID, plan.Images)
+	ids, err := e.resolveProjectImages(ctx, a.ID, plan.Images)
 	if err != nil {
 		return err
 	}
+	if !a.Rollback {
+		w.ImageIDs = ids
+	}
 	dir := filepath.Join(e.root, "projects", a.Target)
+	prior, revision, err := readProject(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if revision != a.Revision {
+		return errors.New("Project changed. Reopen the editor and review your changes.")
+	}
+	w.Previous = previousRevision(prior, w)
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	if err = atomic(filepath.Join(dir, "workspace.json"), w); err != nil {
+	e.stage(a.ID, "Starting services from local images")
+	return e.launchWorkspace(ctx, a.Target, w)
+}
+
+const (
+	msgNoPrevious      = "No previous deployment is available for this project."
+	msgRollbackChanged = "The previous deployment no longer resolves to the same configuration. Review the project before starting it."
+	msgMissingPin      = "The project is missing an image ID. Review its images in the Compose editor."
+)
+
+// Keep one rollback point. A failed launch or a retry must not replace the
+// last working release with a configuration that has never started.
+func previousRevision(prior, next savedWorkspace) *workspaceRevision {
+	if prior.Pending || len(prior.ImageIDs) == 0 {
+		return prior.Previous
+	}
+	if prior.projectDraft == next.projectDraft && maps.Equal(prior.ImageIDs, next.ImageIDs) && fingerprint(prior.Config) == fingerprint(next.Config) {
+		return prior.Previous
+	}
+	return &workspaceRevision{prior.projectDraft, prior.ImageIDs, fingerprint(prior.Config)}
+}
+
+func pinnedServices(services map[string]any, ids map[string]string) (map[string]any, error) {
+	if len(services) == 0 {
+		return nil, errors.New(msgMissingPin)
+	}
+	pinned := make(map[string]any, len(services))
+	for name, value := range services {
+		svc, ok := value.(map[string]any)
+		ref, _ := svc["image"].(string)
+		id := ids[ref]
+		if !ok || ref == "" || len(id) != 71 || !strings.HasPrefix(id, "sha256:") || !hashRE.MatchString(id) {
+			return nil, errors.New(msgMissingPin)
+		}
+		pinned[name] = map[string]any{"image": id, "platform": svc["platform"]}
+	}
+	return pinned, nil
+}
+func (e *Engine) launchWorkspace(ctx context.Context, name string, w savedWorkspace) error {
+	path := filepath.Join(e.root, "projects", name, "workspace.json")
+	w.Pending = true
+	if err := atomic(path, w); err != nil {
 		return err
 	}
-	e.stage(a.ID, "Starting services from local images")
-	return e.compose(ctx, a.Target, "up", "-d", "--wait", "--wait-timeout", "120")
+	if err := e.compose(ctx, name, "up", "-d", "--wait", "--wait-timeout", "120"); err != nil {
+		return err
+	}
+	w.Pending = false
+	return atomic(path, w)
 }
 
 // Compose interpolates string values again when loading the resolved runtime document.

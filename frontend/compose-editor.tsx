@@ -12,12 +12,15 @@ import { ComposeCode } from "./compose-code";
 import { parseCompose } from "./compose-model";
 const tr = translator("containers");
 type Draft = {
+  previous?: boolean;
+  pending?: boolean;
   source: string;
   env: string;
   directory: string;
   revision: string;
 };
 type Plan = {
+  rollback: boolean;
   images: { reference: string; status: string; id?: string }[];
   token: string;
   services: {
@@ -164,6 +167,8 @@ function Editor({
   const location = useLocation();
   const navigate = useNavigate(),
     cache = useQueryClient();
+  const [refreshImages, setRefresh] = useState(false);
+  const [baseline, setBaseline] = useState(original);
   const [draft, setDraft] = useState(original),
     [target, setTarget] = useState(name ?? ""),
     [mode, setMode] = useState(name ? "yaml" : "form"),
@@ -185,9 +190,9 @@ function Editor({
   }, [draft.source]);
   const dirty =
     target !== (name ?? "") ||
-    draft.source !== original.source ||
-    draft.env !== original.env ||
-    draft.directory !== original.directory;
+    draft.source !== baseline.source ||
+    draft.env !== baseline.env ||
+    draft.directory !== baseline.directory;
   const blocker = useBlocker(() => dirty && !allow.current);
   useEffect(() => {
     if (!dirty) return;
@@ -215,11 +220,17 @@ function Editor({
     directory: draft.directory,
     revision: draft.revision,
   };
-  async function check() {
+  async function check(rollback = false) {
     setBusy(true);
     reset();
     try {
-      setPlan(await api<Plan>("project/check", body));
+      setPlan(
+        await api<Plan>("project/check", {
+          ...body,
+          rollback,
+          refreshImages: !rollback && refreshImages,
+        }),
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -227,9 +238,10 @@ function Editor({
     }
   }
   const missing =
-    plan?.images.filter((i) => i.status === "missing").length ?? 0;
+    plan?.images.filter((i) => i.status === "missing" || i.status === "refresh")
+      .length ?? 0;
   const unavailable = plan?.images.some(
-    (i) => !["missing", "compatible"].includes(i.status),
+    (i) => !["missing", "refresh", "compatible"].includes(i.status),
   );
   async function apply() {
     if (!plan || busy || job) return;
@@ -244,6 +256,8 @@ function Editor({
         ...body,
         action: "project.apply",
         plan: plan.token,
+        rollback: plan.rollback,
+        refreshImages: !plan.rollback && refreshImages,
         id: op.current,
       });
       setJob(accepted.id || op.current);
@@ -293,16 +307,22 @@ function Editor({
       setJob("");
       setPlan(undefined);
       op.current = "";
+      setBusy(true);
       void api<Draft>("project?id=" + encodeURIComponent(target))
         .then((current) => {
           if (
-            current.source === draft.source &&
-            current.env === draft.env &&
-            current.directory === draft.directory
-          )
-            setDraft((d) => ({ ...d, revision: current.revision }));
+            plan?.rollback ||
+            (current.source === draft.source &&
+              current.env === draft.env &&
+              current.directory === draft.directory)
+          ) {
+            setDraft(current);
+            setBaseline(current);
+            setRefresh(false);
+          }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => setBusy(false));
     }
   }, [result?.status, job, jobs.data, jobs.isFetching, unknown]);
   return (
@@ -339,7 +359,14 @@ function Editor({
           <p>{tr("discardHint")}</p>
         </Modal>
       )}
-      <fieldset disabled={busy || !!job} className="compose-fields">
+      {draft.pending && !plan?.rollback && (
+        <Notice error>{tr("pendingLaunch")}</Notice>
+      )}
+      <fieldset
+        disabled={busy || !!job || !!plan?.rollback}
+        className="compose-fields"
+        hidden={!!plan?.rollback}
+      >
         <label>
           {tr("name")}
           <input
@@ -406,7 +433,7 @@ function Editor({
             code={() => setMode("yaml")}
           />
         ) : (
-          <div inert={busy || !!job}>
+          <div inert={busy || !!job || !!plan?.rollback}>
             <ComposeCode
               text={draft.source}
               change={(source) => edit({ source })}
@@ -435,12 +462,33 @@ function Editor({
             />
           </details>
         </details>
+        {name && (
+          <label className="compose-refresh">
+            <input
+              type="checkbox"
+              checked={refreshImages}
+              onChange={(event) => {
+                reset();
+                setRefresh(event.target.checked);
+              }}
+            />
+            {tr("refreshImages")}
+          </label>
+        )}
       </fieldset>
       {error && <Notice error>{error}</Notice>}
       {plan && (
         <section className="compose-plan">
-          <h3>{tr("composePlan")}</h3>
-          <p>{tr("composeLocalOnly")}</p>
+          <h3>{tr(plan.rollback ? "rollbackPlan" : "composePlan")}</h3>
+          <p>
+            {tr(
+              plan.rollback
+                ? "rollbackHint"
+                : refreshImages
+                  ? "refreshHint"
+                  : "composeLocalOnly",
+            )}
+          </p>
           <ul>
             {plan.images.map((i) => (
               <li key={i.reference}>
@@ -473,6 +521,23 @@ function Editor({
           </p>
         ) : (
           <>
+            {!plan &&
+              draft.previous &&
+              !dirty &&
+              !importing &&
+              !refreshImages && (
+                <Button
+                  disabled={!ready || busy}
+                  onClick={() => void check(true)}
+                >
+                  {tr("reviewPrevious")}
+                </Button>
+              )}
+            {plan?.rollback && (
+              <Button disabled={busy} onClick={reset}>
+                {tr("cancel")}
+              </Button>
+            )}
             {!plan ? (
               <Button
                 className="primary"
@@ -489,9 +554,11 @@ function Editor({
                 onClick={() => void apply()}
               >
                 <Icon path={mdiPlay} />
-                {missing
-                  ? tr("composeFetchLaunch", { count: String(missing) })
-                  : tr(name ? "composeApply" : "composeLaunch")}
+                {plan.rollback
+                  ? tr("restoreDeployment")
+                  : missing
+                    ? tr("composeFetchLaunch", { count: String(missing) })
+                    : tr(name ? "composeApply" : "composeLaunch")}
               </Button>
             )}
           </>
