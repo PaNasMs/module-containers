@@ -305,5 +305,16 @@
   "server.diagnostic": "Choose a running container and a listed command.",
   "server.diagnosticFailure": "Cannot run the command. Check the Docker connection, container state and installed tools.",
   "server.diagnosticTimeout": "The console stopped waiting. Check the container before running another command.",
-  "server.limits": "Use 1–102400% CPU and 6–1048576 MiB of memory, or leave the limits blank."
+  "server.limits": "Use 1–102400% CPU and 6–1048576 MiB of memory, or leave the limits blank.",
+  "refreshImages": "Check the registry and pull current versions of tagged images on launch",
+  "refreshHint": "Tags can change before launch. The NAS checks the downloaded images before starting services. Pinned digests and local IDs stay fixed.",
+  "composeImage.refresh": "Pull current tag",
+  "rollbackPlan": "Previous deployment",
+  "reviewPrevious": "Review previous deployment",
+  "rollbackHint": "Restore the previous Compose configuration and local image IDs. Services may restart. This keeps current data in folders and volumes. Check that the previous version can read it.",
+  "restoreDeployment": "Restore and start",
+  "server.noPrevious": "No previous deployment is available for this project.",
+  "server.rollbackChanged": "The previous deployment no longer resolves to the same configuration. Review the project before starting it.",
+  "server.missingPin": "The project is missing an image ID. Review its images in the Compose editor.",
+  "pendingLaunch": "The last launch was not confirmed. Check running services and the task log before retrying or restoring the previous deployment."
 }

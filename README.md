@@ -53,7 +53,7 @@ The UI is available in English, Russian and Ukrainian.
 
 Open **Compose projects** to create a project in the service builder, paste YAML, or import a YAML file and its sibling .env from a local NAS folder through Files. Imported files are copied into a private managed workspace. The selected folder is the base for relative bind mounts. Editing either representation updates the same draft. The builder changes individual YAML fields and preserves comments and unknown options. Shared anchor definitions can be edited in YAML.
 
-**Check configuration** resolves the draft with the installed Compose CLI and shows the services, images, mounts and ports. The plan marks each distinct image as local, missing or incompatible. On launch the NAS checks every missing reference in its registry before downloading any. If all are available it downloads the missing images, verifies the local platform and starts services from the checked IDs. Existing local tags (including latest) are reused. Registry or download errors keep the draft in the editor and identify the failing image. **Start project** (or **Apply and start**) rechecks the reviewed plan before starting a background operation. Stopping retains data. The project page links to individual service logs. External projects are listed for inspection. Existing managed projects without original source open with their previously stored resolved configuration. The
+**Check configuration** resolves the draft with the installed Compose CLI and shows the services, images, mounts and ports. The plan marks each distinct image as local, missing or incompatible. On launch the NAS checks every missing reference in its registry before downloading any. If all are available it downloads the missing images, verifies the local platform and starts services from the checked IDs. By default the NAS reuses existing local tags, including latest. Registry or download errors keep the draft in the editor and identify the failing image. **Start project** (or **Apply and start**) rechecks the reviewed plan before starting a background operation. Stopping retains data. The project page links to individual service logs. External projects are listed for inspection. Existing managed projects without original source open with their previously stored resolved configuration. The
 Applications tab is reserved for a future catalog and is hidden; old
 `/containers/apps` links redirect to `/containers/containers`.
 
@@ -89,6 +89,45 @@ Replacing or removing credentials cancels the module's outstanding requests
 for that registry. Previously downloaded images remain available. Revoke a
 token at the registry to disable all copies. A host reinstall may require you
 to enter credentials again.
+
+## Updating and restoring a Compose project
+
+Open a managed project in the Compose editor. **Check configuration** uses
+local images by default. To update mutable tags, select the registry refresh
+option and review the plan. The NAS checks the registry before downloading
+the first image. Tags can move between review and launch. The module checks
+the downloaded images and starts services by local image ID. Digest references
+and explicit local IDs stay fixed. Stopping and starting a saved project reuses
+its recorded IDs. To replace a missing image, open the editor and review a new
+deployment.
+
+The NAS keeps one previous configuration in the root-only project workspace.
+It includes the original YAML, environment, project directory, resolved
+configuration fingerprint and local image IDs. A failed launch leaves the
+new draft pending. Retrying it keeps the last working version available.
+Projects created before this change have no rollback point until they receive
+an update with a different configuration or image ID.
+
+Choose **Review previous deployment** on an unchanged project. The NAS resolves
+the saved source again, checks for changed configuration, unavailable paths
+and port conflicts, and checks the exact local image IDs. If someone removed
+an image, restore that image to the Docker store before trying again. Only
+**Restore and start** applies the reviewed version. It can restart services.
+Services absent from the restored file remain as orphans. Review them before
+removing anything.
+
+Rollback preserves the current contents of volumes and host directories. Back
+up application data before a migration. Check that the older image can use the
+current data before restoring a configuration.
+
+## Compose integration boundaries
+
+| Area | Current behavior and what adoption would require |
+| --- | --- |
+| External projects | The panel can inspect services. Docker labels alone cannot prove ownership of a directory or reconstruct overrides. To transfer control, first compare the supplied files, resolved service names, binds and named volumes with the running project. Keep the original files independent and confirm the handover before replacing services. |
+| Remote sources | Import a reviewed local copy through Files. A future remote importer needs an immutable source revision, scoped access and a bounded download. The Docker host must never resolve arbitrary administrator-supplied URLs while checking a draft. |
+| Support files | The editor reads a sibling `.env`. Includes, service environment files and file-backed secrets remain outside the workspace. A bundle importer would need an explicit file list, limits, a private staging directory and checks against links and paths outside it. Each revision would need its own copy. |
+| Reverse proxy | Published ports alone cannot establish the intended hostname, protocol or trust boundary. Keep explicit web ports. A proxy integration would need a separate route owner, collision checks, certificate policy and a reversible publication step. |
 
 ## Creating a container
 
@@ -193,6 +232,12 @@ The unsigned payload cannot be installed directly. For a local test install, sig
 `dist/bin` and `dist/ui` with `modules/build-archives.py` from the main PaNasMs
 repository and a locally trusted key, then upload the archive in **Modules**. Never
 put signing keys in this repository.
+
+To test deployment on a disposable Docker host, first make sure a compatible
+`alpine:latest` image is available locally. Run
+`PANASMS_COMPOSE_ROLLBACK_QA=1 go test -run TestInstalledWorkspaceRollback ./internal/engine`.
+The test creates a temporary project with networking disabled, checks its
+environment after deployment, update and rollback, then takes it down.
 
 ## Release
 

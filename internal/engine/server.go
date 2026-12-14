@@ -143,6 +143,8 @@ var hashRE = regexp.MustCompile(`^(sha256:)?[a-f0-9]{12,64}$`)
 type Action struct {
 	CPU            int               `json:"cpuPercent"`
 	Memory         int               `json:"memoryMiB"`
+	Refresh        bool              `json:"refreshImages,omitempty"`
+	Rollback       bool              `json:"rollback,omitempty"`
 	Directory      string            `json:"directory"`
 	Revision       string            `json:"revision"`
 	Plan           string            `json:"plan"`
@@ -330,7 +332,7 @@ func (e *Engine) Handler(allowed map[string]bool) http.Handler {
 			}
 			_, managedErr := os.Stat(filepath.Join(dir, "workspace.json"))
 			resolved, _ := json.Marshal(project.Config)
-			output(w, 200, map[string]any{"compose": string(resolved), "source": project.Compose, "revision": revision, "env": project.Env, "directory": project.Directory, "workspace": managedErr == nil})
+			output(w, 200, map[string]any{"previous": project.Previous != nil, "pending": project.Pending, "compose": string(resolved), "source": project.Compose, "revision": revision, "env": project.Env, "directory": project.Directory, "workspace": managedErr == nil})
 		case r.URL.Path == "/project/check" && r.Method == "POST":
 			var a Action
 			if !decode(w, r, &a) {
@@ -726,17 +728,26 @@ func (e *Engine) execute(ctx context.Context, a Action) error {
 			if err != nil {
 				return err
 			}
-			images, err := e.inspectProjectImages(ctx, workspace.Config["services"].(map[string]any), host)
+			services, _ := workspace.Config["services"].(map[string]any)
+			pinned := len(workspace.ImageIDs) > 0
+			if pinned {
+				services, err = pinnedServices(services, workspace.ImageIDs)
+				if err != nil {
+					return err
+				}
+			}
+			images, err := e.inspectProjectImages(ctx, services, host)
 			if err != nil {
 				return err
 			}
-			workspace.ImageIDs, err = e.resolveProjectImages(ctx, a.ID, images)
+			ids, err := e.resolveProjectImages(ctx, a.ID, images)
 			if err != nil {
 				return err
 			}
-			if err = atomic(filepath.Join(dir, "workspace.json"), workspace); err != nil {
-				return err
+			if !pinned {
+				workspace.ImageIDs = ids
 			}
+			return e.launchWorkspace(ctx, a.Target, workspace)
 		}
 		return e.compose(ctx, a.Target, "up", "-d", "--wait", "--wait-timeout", "120")
 	case "project.stop":

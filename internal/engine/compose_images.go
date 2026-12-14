@@ -90,7 +90,7 @@ func (e *Engine) resolveProjectImages(ctx context.Context, job string, images []
 		return nil, err
 	}
 	for _, image := range images {
-		if image.Status != "missing" {
+		if image.Status != "missing" && image.Status != "refresh" {
 			continue
 		}
 		e.stage(job, "Downloading missing image: "+image.Reference)
@@ -111,7 +111,7 @@ func (e *Engine) resolveProjectImages(ctx context.Context, job string, images []
 		if local.Status != "compatible" {
 			return nil, fmt.Errorf("%s: %s", image.Reference, msgImageIncompatible)
 		}
-		if image.ID != "" && image.ID != local.ID {
+		if image.Status != "refresh" && image.ID != "" && image.ID != local.ID {
 			return nil, fmt.Errorf("%s: local image changed; check the project again", image.Reference)
 		}
 		ids[image.Reference] = local.ID
@@ -126,7 +126,7 @@ func (e *Engine) checkProjectRegistries(ctx context.Context, job string, images 
 		switch image.Status {
 		case "compatible":
 			continue
-		case "missing":
+		case "missing", "refresh":
 			if err := ctx.Err(); err != nil {
 				failures = append(failures, fmt.Errorf("%s: registry check incomplete: %w", image.Reference, err))
 				continue

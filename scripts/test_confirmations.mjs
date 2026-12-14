@@ -143,12 +143,30 @@ try {
                     env: "",
                     directory: "",
                     revision: "fixture",
+                    previous: true,
                   },
                 });
-              if (endpoint === "check")
+              if (endpoint === "check") {
+                const { rollback, refreshImages } = route
+                  .request()
+                  .postDataJSON();
+                assert.ok(!(rollback && refreshImages));
                 return route.fulfill({
-                  json: { images: [], services: [], token: "fixture-plan" },
+                  json: {
+                    rollback,
+                    images: rollback
+                      ? [
+                          {
+                            reference: "sha256:" + "a".repeat(64),
+                            status: "compatible",
+                          },
+                        ]
+                      : [],
+                    services: [],
+                    token: "fixture-plan",
+                  },
                 });
+              }
               if (endpoint === "jobs") {
                 if (!testCompose || !requests.length)
                   return route.fulfill({ json: [] });
@@ -413,6 +431,14 @@ try {
             const button = (name) =>
               page.getByRole("button", { name, exact: true });
             await button(t.edit + " · example").press("Enter");
+            await button(t.reviewPrevious).press("Enter");
+            await expect(page.getByText(t.rollbackHint)).toBeVisible();
+            await expect(page.locator(".compose-fields")).toBeHidden();
+            await checkAction(button(t.restoreDeployment));
+            await button(t.cancel).press("Enter");
+            assert.equal(requests.length, 0);
+            await page.getByRole("checkbox", { name: t.refreshImages }).check();
+            await expect(button(t.reviewPrevious)).toHaveCount(0);
             await button(t.composeBuilder).press("Enter");
             await page
               .getByText(t.composeResources, { exact: true })
@@ -498,6 +524,8 @@ try {
             );
             assert.match(requests[0].id, /^[a-f0-9]{32}$/);
             assert.equal(requests[0].action, "project.apply");
+            assert.equal(requests[0].refreshImages, true);
+            assert.equal(requests[0].rollback, false);
             assert.equal(requests[0].directory, "/fixture");
             assert.ok(requests[0].compose.includes("../data"));
             assert.ok(requests[0].compose.includes("cache:/cache"));
