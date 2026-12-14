@@ -115,13 +115,14 @@ func (v *registryVault) change(ctx context.Context, form registryForm, remove bo
 		}
 		entries[host] = registryEntry{form.Username, encrypted}
 	}
-	if atomic(v.path, entries) != nil {
-		return errors.New(msgRegistryUnavailable)
-	}
+	// Directory sync can fail after rename. Cancel even when persistence reports an error.
 	for lease := range v.leases {
 		if lease.host == host {
 			lease.cancel()
 		}
+	}
+	if atomic(v.path, entries) != nil {
+		return errors.New(msgRegistryUnavailable)
 	}
 	return nil
 }

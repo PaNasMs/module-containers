@@ -542,7 +542,8 @@ function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{
   const own=(p:PortDraft)=>!!initial&&imageLocked&&initial.ports.some(o=>o.host===p.host&&o.published===p.published&&o.protocol===p.protocol);
   const busyPort=(i:number)=>probe?.key===probeKey&&probe.rows[i]&&!probe.rows[i].free&&!own(ports[i])?probe.rows[i]:undefined;
   const validCPU=cpu===""||(/^\d+$/.test(cpu)&&+cpu>=1&&+cpu<=102400);
-  const validMemory=memory===""||(/^\d+$/.test(memory)&&+memory>=6&&+memory<=1048576);
+  const originalMemory=imageLocked&&initial?.image===selected&&Number.isFinite(initial.memoryMiB)&&memory===String(initial.memoryMiB);
+  const validMemory=memory===""||originalMemory||(/^\d+$/.test(memory)&&+memory>=6&&+memory<=1048576);
   const valid=validCPU&&validMemory&&!!config && config.id===selected && config.platformCheck.status==="compatible" &&
     ports.every(p=>p.container>=1&&p.container<=65535&&p.published>=1&&p.published<=65535) &&
     env.every(e=>!!e.key&&!e.key.includes("=")) && new Set(env.map(e=>e.key)).size===env.length &&
@@ -999,6 +1000,7 @@ function ContainerConfiguration({container}:{container:Container}) {
       }
       await api("action",{action:"project.save",target:project,displayName:project,compose:JSON.stringify(next).replace(/\$/g,"$$$$"),id:operationID()});
       baseline.current=JSON.stringify(draft);toast(tr("accepted"));void q.invalidateQueries({queryKey:jobsKey});
+      void q.invalidateQueries({queryKey:["containers","project-form",project],refetchType:"none"});
     }catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
   }
   return <div className="containers-form container-config-form">

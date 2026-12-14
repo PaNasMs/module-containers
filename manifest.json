@@ -5,7 +5,7 @@
   "version": "0.2.5",
   "api": 1,
   "widgets": {"containers:shortcut": [1, 1]},
-  "core": ">=0.2.15,<0.3.0",
+  "core": ">=0.2.27,<0.3.0",
   "architecture": "arm64",
   "signer": "panasms-local",
   "service": "bin/server",
