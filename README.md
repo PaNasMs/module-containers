@@ -7,7 +7,7 @@ sources, pulls images, creates containers from forms and manages images, network
 volumes and the Docker data directory. Project website:
 <https://panasms.github.io/>.
 
-The module is a preview. The current version is 0.2.5. It requires PaNasMs core
+The module is a preview. The current version is 0.2.6. It requires PaNasMs core
 `>=0.2.15,<0.3.0` and module API 1, and is published for ARM64 and AMD64.
 
 ## Install
