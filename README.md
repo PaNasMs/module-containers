@@ -7,8 +7,8 @@ sources, pulls images, creates containers from forms and manages images, network
 volumes and the Docker data directory. Project website:
 <https://panasms.github.io/>.
 
-The module is a preview. The current version is 0.2.0. It requires PaNasMs core
-`>=0.2.15,<0.3.0` and module API 1, and is published for ARM64 and AMD64.
+The module is a preview. The current version is 0.2.5. It requires PaNasMs core
+`>=0.2.27,<0.3.0` and module API 1, and is published for ARM64 and AMD64.
 
 ## Install
 
@@ -56,6 +56,39 @@ Open **Compose projects** to create a project in the service builder, paste YAML
 **Check configuration** resolves the draft with the installed Compose CLI and shows the services, images, mounts and ports. The plan marks each distinct image as local, missing or incompatible. On launch the NAS checks every missing reference in its registry before downloading any. If all are available it downloads the missing images, verifies the local platform and starts services from the checked IDs. Existing local tags (including latest) are reused. Registry or download errors keep the draft in the editor and identify the failing image. **Start project** (or **Apply and start**) rechecks the reviewed plan before starting a background operation. Stopping retains data. The project page links to individual service logs. External projects are listed for inspection. Existing managed projects without original source open with their previously stored resolved configuration. The
 Applications tab is reserved for a future catalog and is hidden; old
 `/containers/apps` links redirect to `/containers/containers`.
+
+## Container controls
+
+Open a running container and choose **Diagnostic console**. It runs one of
+`id`, `pwd`, `date -u`, `uname -a` or `df -h` as the configured container user.
+The image must provide the selected utility. The console sends no input and
+displays the first 64 KiB of output. It stops waiting after ten seconds. A
+disconnect or timeout can leave the command running in the container. Check
+its state before retrying. Opening a shortcut or refreshing the page only
+reads state.
+
+The create and edit forms accept CPU percentages (100% equals one core) and
+memory in MiB. Clear a field to remove that limit. The NAS checks the Compose
+configuration before applying the changes. For managed Compose projects, edit
+`cpus` and `mem_limit` in the project source.
+
+In the desktop editor add **Container shortcut** and select a container. Each
+shortcut uses the full container ID. If the container disappears, the shortcut
+opens the container list. Select the replacement in the desktop editor.
+
+In Docker settings add the exact registry host and optional port, a username
+and a pull token. Use `docker.io` for Docker Hub. Credentials are shared by NAS
+administrators. Prefer a read-only token and use a trusted connection to the
+panel. The NAS uses `systemd-creds` with its host key to encrypt credentials at
+rest. Only the username and host are visible in settings. The module sends
+authentication to the local Docker daemon for matching registry checks and
+image pulls, including missing images in Compose projects. Keep TLS verification
+enabled on the daemon and use trusted registries.
+
+Replacing or removing credentials cancels the module's outstanding requests
+for that registry. Previously downloaded images remain available. Revoke a
+token at the registry to disable all copies. A host reinstall may require you
+to enter credentials again.
 
 ## Creating a container
 
@@ -121,8 +154,7 @@ containerd snapshotter store or Docker `live-restore` is enabled.
 - Image builds, importing remote Compose sources, bundled support files and
   adopting Compose projects created outside the module. Such projects are shown,
   but the module does not rewrite their files.
-- A container console, a credential UI for private registries, desktop shortcuts
-  and reverse-proxy configuration for web interfaces.
+- Reverse-proxy configuration for web interfaces.
 - Tested coexistence of Docker's firewall rules with NAS connection sharing. No
   sharing group was active when this was last installed, so the combination is
   untested.

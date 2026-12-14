@@ -30,6 +30,9 @@ func NewDocker() *Docker {
 	}}, Timeout: 30 * time.Second}}
 }
 func (d *Docker) Call(ctx context.Context, method, path string, body any, out any) error {
+	return d.call(ctx, method, path, body, out, "")
+}
+func (d *Docker) call(ctx context.Context, method, path string, body, out any, header string) error {
 	var b io.Reader
 	if body != nil {
 		raw, e := json.Marshal(body)
@@ -44,6 +47,10 @@ func (d *Docker) Call(ctx context.Context, method, path string, body any, out an
 	}
 	req.Header.Set("Content-Type", "application/json")
 	client := *d.Client
+	if header != "" {
+		req.Header.Set("X-Registry-Auth", header)
+		client.CheckRedirect = noRedirect
+	}
 	if strings.Contains(path, "/stop?") || strings.Contains(path, "/restart?") {
 		parsed, err := url.Parse(path)
 		if err != nil {

@@ -47,6 +47,7 @@ try {
             viewport: { width, height: 900 },
           });
           const requests = [];
+          let diagnostics = 0;
           let phase = "running";
           const errors = [];
           const seenRequests = [];
@@ -124,6 +125,16 @@ try {
                     migration: null,
                   },
                 });
+              if (endpoint === "console") {
+                assert.deepEqual(route.request().postDataJSON(), {
+                  id: "container-running-fixture",
+                  command: "id",
+                });
+                diagnostics++;
+                return diagnostics === 1
+                  ? route.fulfill({ status: 502, json: { error: "Docker offline" } })
+                  : route.fulfill({ json: { text: "uid=1000", limited: false } });
+              }
               if (endpoint === "project")
                 return route.fulfill({
                   json: {
@@ -210,6 +221,21 @@ try {
           const runningRow = page
             .getByRole("row")
             .filter({ hasText: longName });
+          await runningRow.getByRole("link").press("Enter");
+          if (width < 1024) {
+            await page.locator(".container-detail-page .section-switcher").press("Enter");
+            await dialog.getByRole("button", { name: t.console }).press("Enter");
+          } else {
+            await page.getByRole("link", { name: t.console }).press("Enter");
+          }
+          const runCommand = page.getByRole("button", { name: t.runCommand });
+          await runCommand.press("Enter");
+          await expect(page.getByText("Docker offline")).toBeVisible();
+          await runCommand.press("Enter");
+          await expect(page.getByText("uid=1000")).toBeVisible();
+          await checkAction(runCommand);
+          await page.locator(".container-back").press("Enter");
+          assert.equal(diagnostics, 2);
           const stopTrigger = runningRow.locator("button").nth(1);
           await expect(stopTrigger).toHaveAttribute(
             "aria-label",

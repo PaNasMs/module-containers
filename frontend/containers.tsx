@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate, useBlocker } from "react-router-dom";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
   mdiDocker,
+  mdiConsoleLine,
   mdiPlus,
   mdiCodeBraces,
   mdiRefresh,
@@ -42,6 +43,7 @@ import en from "./locales/en.json";
 import ru from "./locales/ru.json";
 import uk from "./locales/uk.json";
 import "./containers.css";
+import {Console, Registries} from "./controls";
 import {Modal} from "./container-dialog";
 import {ComposeEditor} from "./compose-editor";
 registerTranslations("containers", { en, ru, uk });
@@ -499,7 +501,7 @@ type Problem = {field:string;index:number;error:string};
 const wirePort = ({host,container,published,protocol}:PortDraft) => ({host,container,published,protocol});
 type MountDraft = {source:string;target:string;readOnly:boolean};
 type LocalConfig = {id:string; platformCheck:PlatformCheck; ports:PortDraft[];environment:Record<string,string>;volumes:string[];addresses:string[]};
-type EditorSeed = {image:string; ports:PortDraft[]; environment:Record<string,string>; mounts:MountDraft[]; webPort:number; network:string};
+type EditorSeed = {cpuPercent:number;memoryMiB:number;image:string; ports:PortDraft[]; environment:Record<string,string>; mounts:MountDraft[]; webPort:number; network:string};
 function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{onChange:(value:Action|null)=>void;initial?:EditorSeed;imageLocked?:boolean;problems?:Problem[]}) {
   const state=useStateData();
   const [selected,setSelected]=useState(initial?.image ?? "");
@@ -507,6 +509,9 @@ function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{
   const [ports,setPorts]=useState<PortDraft[]>([]);
   const [env,setEnv]=useState<{key:string;value:string}[]>([]);
   const [mounts,setMounts]=useState<MountDraft[]>([]);
+  const [touchedLimits,setTouchedLimits]=useState({cpu:false,memory:false});
+  const [cpu,setCPU]=useState("");
+  const [memory,setMemory]=useState("");
   const [web,setWeb]=useState(0);
   const [network,setNetwork]=useState("");
   const [folder,setFolder]=useState<number|null>(null);
@@ -515,6 +520,8 @@ function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{
   useEffect(()=>{
     if (!detail.data || detail.data.id!==selected) return;
     const seed=initial&&initial.image===selected?initial:undefined;
+    setTouchedLimits({cpu:false,memory:false});
+    setCPU(String(seed?.cpuPercent||""));setMemory(String(seed?.memoryMiB||""));
     setConfig(detail.data);setPorts(seed?.ports ?? detail.data.ports.map(p=>p.published!==p.container?{...p,taken:p.container}:p));
     setEnv(Object.entries(seed?.environment ?? detail.data.environment).map(([key,value])=>({key,value})));
     setMounts(seed?.mounts ?? detail.data.volumes.map(target=>({target,source:"",readOnly:false})));setWeb(seed?.webPort ?? 0);setNetwork(seed?.network ?? "");
@@ -534,14 +541,17 @@ function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{
   },[probeKey,loaded]);
   const own=(p:PortDraft)=>!!initial&&imageLocked&&initial.ports.some(o=>o.host===p.host&&o.published===p.published&&o.protocol===p.protocol);
   const busyPort=(i:number)=>probe?.key===probeKey&&probe.rows[i]&&!probe.rows[i].free&&!own(ports[i])?probe.rows[i]:undefined;
-  const valid=!!config && config.id===selected && config.platformCheck.status==="compatible" &&
+  const validCPU=cpu===""||(/^\d+$/.test(cpu)&&+cpu>=1&&+cpu<=102400);
+  const originalMemory=imageLocked&&initial?.image===selected&&Number.isFinite(initial.memoryMiB)&&memory===String(initial.memoryMiB);
+  const validMemory=memory===""||originalMemory||(/^\d+$/.test(memory)&&+memory>=6&&+memory<=1048576);
+  const valid=validCPU&&validMemory&&!!config && config.id===selected && config.platformCheck.status==="compatible" &&
     ports.every(p=>p.container>=1&&p.container<=65535&&p.published>=1&&p.published<=65535) &&
     env.every(e=>!!e.key&&!e.key.includes("=")) && new Set(env.map(e=>e.key)).size===env.length &&
     mounts.every(m=>!m.source||(m.target.startsWith("/")&&m.target!=="/")) &&
     new Set(mounts.filter(m=>m.source).map(m=>m.target)).size===mounts.filter(m=>m.source).length;
   useEffect(()=>{
-    onChange(valid&&folder===null?{action:"image.create",image:selected,ports:ports.map(wirePort),environment:Object.fromEntries(env.map(e=>[e.key,e.value])),mounts:mounts.filter(m=>m.source),webPort:ports.some(p=>p.protocol==="tcp"&&p.published===web)?web:0,network}:null);
-  },[valid,selected,ports,env,mounts,web,network,folder]);
+    onChange(valid&&folder===null?{action:"image.create",cpuPercent:Number(cpu),memoryMiB:Number(memory),image:selected,ports:ports.map(wirePort),environment:Object.fromEntries(env.map(e=>[e.key,e.value])),mounts:mounts.filter(m=>m.source),webPort:ports.some(p=>p.protocol==="tcp"&&p.published===web)?web:0,network}:null);
+  },[valid,selected,ports,env,mounts,web,network,folder,cpu,memory]);
   function port(index:number,patch:Partial<PortDraft>){setPorts(rows=>rows.map((row,i)=>i===index?{...row,taken:undefined,...patch}:row))}
   const problem=(field:string,index=0)=>problems.filter(p=>p.field===field&&p.index===index);
   function mount(index:number,patch:Partial<MountDraft>){setMounts(rows=>rows.map((row,i)=>i===index?{...row,...patch}:row))}
@@ -582,7 +592,13 @@ function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{
         {env.map((entry,i)=><div className="containers-env-row" key={i}><label className="field"><span className="containers-row-label">{tr("variableName")}</span><input value={entry.key} onChange={e=>setEnv(env.map((r,n)=>n===i?{...r,key:e.target.value}:r))}/></label><label className="field"><span className="containers-row-label">{tr("value")}</span><input type={/password|secret|token/i.test(entry.key)?"password":"text"} autoComplete="off" value={entry.value} onChange={e=>setEnv(env.map((r,n)=>n===i?{...r,value:e.target.value}:r))}/></label><ActionIcon icon={mdiDeleteOutline} label={tr("remove")} onClick={()=>setEnv(env.filter((_,n)=>n!==i))}/></div>)}
       </details>
       <label className="field">{tr("network")}<select value={network} onChange={e=>setNetwork(e.target.value)}><option value="">{tr("defaultNetwork")}</option>{state.data?.networks.filter(n=>n.Driver==="bridge"&&n.Name!=="bridge").map(n=><option key={n.Id}>{n.Name}</option>)}</select></label>
-      {!valid&&<Notice error>{tr("invalidConfiguration")}</Notice>}
+      <section className="containers-editor">
+        <h3>{tr("limits")}</h3>
+        <p className="muted" id="limit-hint">{tr("limitsHint")} {tr("server.limits")}</p>
+        <label className="field">{tr("cpuPercent")}<input type="text" inputMode="numeric" aria-describedby="limit-hint" aria-invalid={touchedLimits.cpu&&!validCPU} onBlur={()=>setTouchedLimits(prev=>({...prev,cpu:true}))} value={cpu} onChange={e=>setCPU(e.target.value)}/></label>
+        <label className="field">{tr("memoryMiB")}<input type="text" inputMode="numeric" aria-describedby="limit-hint" aria-invalid={touchedLimits.memory&&!validMemory} onBlur={()=>setTouchedLimits(prev=>({...prev,memory:true}))} value={memory} onChange={e=>setMemory(e.target.value)}/></label>
+      </section>
+      {(!validCPU&&touchedLimits.cpu||!validMemory&&touchedLimits.memory)?<Notice error>{tr("server.limits")}</Notice>:validCPU&&validMemory&&!valid&&<Notice error>{tr("invalidConfiguration")}</Notice>}
     </>}
   </>;
 }
@@ -611,6 +627,7 @@ function Create({
     ports: (seed.ports as PortDraft[] | undefined) ?? [],
     environment: (seed.environment as Record<string, string> | undefined) ?? {},
     mounts: (seed.mounts as MountDraft[] | undefined) ?? [],
+    cpuPercent: Number(seed.cpuPercent)||0, memoryMiB: Number(seed.memoryMiB)||0,
     webPort: Number(seed.webPort) || 0,
     network: String(seed.network ?? ""),
   });
@@ -821,6 +838,7 @@ export function DockerSettings() {
               </Button>
             ) : null}
           </section>
+          <Registries/>
           {state.data?.migration && (
             <>
               <Notice error>{tr("recoverHint")}</Notice>
@@ -887,7 +905,7 @@ function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:
   const project=container?.Labels["com.docker.compose.project"];
   const managed=!!project&&!!state.data?.projects.some(p=>p.name===project);
   const single=managed&&state.data?.containers.filter(c=>c.Labels["com.docker.compose.project"]===project).length===1;
-  const tabs=["details","logs",...(managed?["configuration"]:[])];
+  const tabs=["details","logs","console",...(managed?["configuration"]:[])];
   const active=tabs.includes(view)?view:"details";
   useEffect(()=>{if(view==="stats")navigate(`/containers/containers/${id}/details`,{replace:true})},[view,id,navigate]);
   const local=state.data?.images.find(i=>i.Id===container?.Image);
@@ -902,7 +920,7 @@ function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:
   return <div className="containers-module container-detail-page">
     <div className="page-heading detail"><div><Link to="/containers/containers" className="container-back">← {tr("containers")}</Link><h1 className="container-detail-title">{name}</h1><p className="muted">{image} · {container?tr(container.State):tr("loading")}</p></div>{container&&controls(single?"project":"container",single?project!:id,name,container.State==="running",["running","restarting"].includes(container.State))}</div>
     <div className="section-layout">
-    <SectionNav label={name} value={active} items={tabs.map(tab=>({id:tab,title:tr(tab),to:`/containers/containers/${id}/${tab}`,icon:{details:mdiInformationOutline,logs:mdiTextBoxOutline,configuration:mdiCogOutline}[tab]}))}/>
+    <SectionNav label={name} value={active} items={tabs.map(tab=>({id:tab,title:tr(tab),to:`/containers/containers/${id}/${tab}`,icon:{details:mdiInformationOutline,logs:mdiTextBoxOutline,console:mdiConsoleLine,configuration:mdiCogOutline}[tab]}))}/>
     <div className="container-detail-body surface">
     {active==="details"&&(detail.isPending?<p>{tr("loading")}</p>:detail.error?<Notice error>{detail.error.message}</Notice>:data&&<>
       <dl className="container-facts">{[
@@ -921,6 +939,7 @@ function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:
       {container?.Ports.filter(p=>p.Type==="tcp"&&String(p.PublicPort)===container.Labels["com.panasms.web-port"]).map(p=><a key={p.PublicPort} className="button" href={`http://${location.hostname}:${p.PublicPort}/`} target="_blank" rel="noopener noreferrer">{tr("open")}</a>)}
     </>)}
     {active==="logs"&&(logs.error?<Notice error>{logs.error.message}</Notice>:<pre className="container-log" tabIndex={0}>{logs.data?.text||tr(logs.isPending?"loading":"empty")}</pre>)}
+    {active==="console"&&<Console key={id} id={id} running={container?.State==="running"}/>}
     {active==="configuration"&&container&&<ContainerConfiguration key={id} container={container}/>}
     </div>
     </div>
@@ -930,7 +949,7 @@ function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:
 function ContainerConfiguration({container}:{container:Container}) {
   const project=container.Labels["com.docker.compose.project"];
   const service=container.Labels["com.docker.compose.service"];
-  const saved=useQuery({queryKey:["containers","project-form",project],queryFn:()=>api<{compose:string;workspace:boolean}>("project?id="+encodeURIComponent(project)),staleTime:Infinity});
+  const saved=useQuery({queryKey:["containers","project-form",project],queryFn:()=>api<{compose:string;workspace:boolean}>("project?id="+encodeURIComponent(project)),staleTime:Infinity,gcTime:0});
   const [draft,setDraft]=useState<Action|null>(null);
   const baseline=useRef<string|null>(null);
   const acceptDraft=(value:Action|null)=>{if(value&&baseline.current===null)baseline.current=JSON.stringify(value);setDraft(value)};
@@ -958,6 +977,7 @@ function ContainerConfiguration({container}:{container:Container}) {
     ports:(config.ports??[]).map((p:any)=>({host:p.host_ip||"0.0.0.0",container:Number(p.target),published:Number(p.published),protocol:p.protocol||"tcp"})),
     environment:config.environment??{},
     mounts:(config.volumes??[]).map((m:any)=>({source:m.source??"",target:m.target,readOnly:!!m.read_only})),
+    cpuPercent:Math.round(Number(config.cpus||0)*100),memoryMiB:Number(config.mem_limit||0)/1048576,
     webPort:Number(config.labels?.["com.panasms.web-port"])||0,
     network:composeDocument.networks?.["panasms-"+service]?.name??composeDocument.networks?.shared?.name??""
   };
@@ -968,6 +988,8 @@ function ContainerConfiguration({container}:{container:Container}) {
       const next=JSON.parse(saved.data!.compose),s=next.services[service];
       s.ports=(draft.ports as PortDraft[]).map(p=>({target:p.container,published:String(p.published),protocol:p.protocol,host_ip:p.host}));
       s.environment=draft.environment;
+      if(draft.cpuPercent!==initial.cpuPercent){if(draft.cpuPercent)s.cpus=Number(draft.cpuPercent)/100;else delete s.cpus}
+      if(draft.memoryMiB!==initial.memoryMiB){if(draft.memoryMiB)s.mem_limit=Number(draft.memoryMiB)*1048576;else delete s.mem_limit}
       const edited=draft.mounts as MountDraft[];
       s.volumes=edited.map(m=>({...config.volumes?.find((v:any)=>v.target===m.target),type:m.source.startsWith("/")?"bind":"volume",source:m.source,target:m.target,read_only:m.readOnly}));
       s.labels={...s.labels};delete s.labels["com.panasms.web-port"];if(draft.webPort)s.labels["com.panasms.web-port"]=String(draft.webPort);
@@ -978,6 +1000,7 @@ function ContainerConfiguration({container}:{container:Container}) {
       }
       await api("action",{action:"project.save",target:project,displayName:project,compose:JSON.stringify(next).replace(/\$/g,"$$$$"),id:operationID()});
       baseline.current=JSON.stringify(draft);toast(tr("accepted"));void q.invalidateQueries({queryKey:jobsKey});
+      void q.invalidateQueries({queryKey:["containers","project-form",project],refetchType:"none"});
     }catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
   }
   return <div className="containers-form container-config-form">
@@ -1327,6 +1350,23 @@ function ModulePage() {
   if (!Tabs?.Root || !FolderPicker) return <Notice error>{tr("coreUpdateRequired")}</Notice>;
   return <Page/>;
 }
+
+function ShortcutSettings({value,onChange}:{value:Record<string,string>;onChange:(v:Record<string,string>)=>void}){
+  const state=useStateData();
+  if(state.error)return <Notice error>{state.error.message}</Notice>;
+  if(!state.data)return <p>{tr("loading")}</p>;
+  return <label className="field">{tr("shortcut")}<select value={value.id??""} onChange={event=>onChange({id:event.target.value})}>
+    <option value="">{tr("containers")}</option>
+    {state.data.containers.map(item=><option key={item.Id} value={item.Id}>{item.Names[0]?.replace(/^\//,"")||item.Id.slice(0,12)}</option>)}
+  </select><small>{tr("shortcutHint")}</small></label>
+}
+function ContainerShortcut({config,editing}:{config?:Record<string,string>;editing?:boolean}){
+  const state=useStateData();
+  const item=state.data?.containers.find(c=>c.Id===config?.id);
+  const name=item?.Names[0]?.replace(/^\//,"")||(config?.id?tr(state.isPending?"loading":"unavailable"):tr("containers"));
+  const body=<><span className="desktop-app-icon"><Icon path={mdiDocker} size={30}/></span><span>{name}</span></>;
+  return <Link className="shortcut-link container-shortcut" onClick={e=>editing&&e.preventDefault()} to={item?`/containers/containers/${item.Id}/details`:"/containers/containers"}>{body}</Link>
+}
 const moduleDefinition = {
   id: "containers",
   title: tr("title"),
@@ -1334,6 +1374,7 @@ const moduleDefinition = {
   routes: ["apps", "containers", "containers/:id/:view", "containers/:id", "projects", "projects/create/new", "projects/:id", "projects/:id/edit", "images", "networks", "volumes", "tasks"],
   icon: mdiDocker,
   component: ModulePage,
+  widgets:{"containers:shortcut":{title:tr("shortcut"),module:tr("title"),href:"/containers",width:1,height:1,bare:true,component:ContainerShortcut,configure:ShortcutSettings,icon:mdiDocker}},
   backgroundIndicator: Background,
   tasks: TaskContribution,
   taskHistory: {
@@ -1344,6 +1385,7 @@ const moduleDefinition = {
   settings: [
     {
       id: "containers",
+      administratorOnly: true,
       title: tr("title"),
       icon: mdiDocker,
       component: DockerSettings,
