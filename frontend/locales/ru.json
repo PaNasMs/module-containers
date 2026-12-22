@@ -322,6 +322,7 @@
   "imageCheck": "Проверить образ",
   "imageCheckingLocal": "Проверяем, есть ли образ на NAS…",
   "imageCheckError": "Не удалось проверить образ. Повторите попытку.",
+  "imagePrivateAddress": "Уберите из адреса логин, пароль и всё после ? или #. Данные для входа сохраните в настройках реестра.",
   "imageNeedsDownload": "Образ {{image}} нужно скачать на NAS.",
   "imageDownload": "Скачать образ",
   "imageRequestingDownload": "Отправляем запрос на скачивание образа…",

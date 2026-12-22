@@ -94,7 +94,7 @@ func (e *Engine) inventory(containers []Container) ([]projectSummary, error) {
 		dir := filepath.Join(e.root, "projects", v.Name())
 		w, rev, err := readProject(dir)
 		p := projectSummary{Name: v.Name(), Revision: rev, ProjectID: w.ProjectID, Pending: w.Pending || retryableCreate(dir), Services: serviceSummaries(w.Config)}
-		if _, statErr := os.Stat(filepath.Join(dir, "workspace.json")); statErr == nil {
+		if err == nil && !w.Form {
 			p.Editor = "compose"
 		}
 		if err != nil || !nameRE.MatchString(v.Name()) || len(p.Services) == 0 {

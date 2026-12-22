@@ -146,10 +146,17 @@ try {
       await dialog.getByRole("button", { name: /nginx/ }).press("Enter");
       assert.equal(term, "ngi");
       await expect(image).toHaveValue("nginx:latest");
+      for (const invalid of ["https://user:fixture@registry.example.org/web", privateURL + "?key=fixture"]) {
+        await image.fill(invalid);
+        await image.press("Enter");
+        await expect(dialog.getByText(t.imagePrivateAddress)).toBeVisible();
+        await expect(image).toHaveAttribute("aria-invalid", "true");
+      }
       assert.deepEqual(resolutions, []);
       await image.fill(hubURL);
-      await button(t.imageCheck).press("Enter");
+      await image.press("Enter");
       await expect.poll(() => resolutions).toEqual([hubURL]);
+      await expect(dialog.getByText(hubReference, { exact: true })).toBeVisible();
     } else {
       await image.fill(privateURL);
       assert.equal(pulls.length, 0);

@@ -464,7 +464,7 @@ function ImageTags({ repository, tag, onChange, showReference }: { repository: s
         {options.map(t => <option key={t} value={t}>{t}</option>)}
         <option value="__manual">{tr("tagManual")}</option>
       </select> : <input value={tag} onChange={(e) => onChange(e.target.value)} placeholder="8.4" maxLength={128} />}
-      <small>{tr("tagHint")}</small>
+      {tag === "latest" && <small>{tr("tagHint")}</small>}
     </label>
     {tags.isFetching && <p className="muted" role="status">{tr("tagsLoading")}</p>}
     {hub && tags.isError && <p role="status">{tr("tagsError")}</p>}
@@ -474,7 +474,7 @@ function ImageTags({ repository, tag, onChange, showReference }: { repository: s
 }
 function ImagePicker({
   value, onChange, hint = "imageSearchHint", disabled = false, browse = true,
-  previewPlatform = true, tagReference, invalid = false, describedBy, inputRef,
+  previewPlatform = true, tagReference, invalid = false, describedBy, inputRef, onCheck,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -485,6 +485,7 @@ function ImagePicker({
   tagReference?: string;
   invalid?: boolean;
   describedBy?: string;
+  onCheck?: () => void;
   inputRef?: import("react").RefObject<HTMLInputElement | null>;
 }) {
   const [term, setTerm] = useState("");
@@ -512,7 +513,12 @@ function ImagePicker({
   const visible = searchable && term === input;
   return <div className="container-image-picker">
     <label className="field"><span id="container-image-label">{tr("image")}</span>
-      <input ref={inputRef} value={value} onChange={(e) => { setSelected(""); onChange(e.target.value); }} placeholder="nginx, ghcr.io/owner/image:tag" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={512} readOnly={disabled} aria-labelledby="container-image-label" aria-invalid={invalid || undefined} aria-describedby={["container-image-hint", describedBy].filter(Boolean).join(" ")} />
+      <input ref={inputRef} value={value} onKeyDown={event => {
+        if (event.key === "Enter" && !event.nativeEvent.isComposing && !disabled && input && onCheck) {
+          event.preventDefault();
+          onCheck();
+        }
+      }} onChange={(e) => { setSelected(""); onChange(e.target.value); }} placeholder="nginx, ghcr.io/owner/image:tag" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={512} readOnly={disabled} aria-labelledby="container-image-label" aria-invalid={invalid || undefined} aria-describedby={["container-image-hint", describedBy].filter(Boolean).join(" ")} />
       <small id="container-image-hint">{tr(hint)}</small>
     </label>
     {!disabled && (tagReference || (browse && (selected || hasTag || (previewPlatform && input.includes(".") && input.includes("/"))))) && !reference.includes("@") && <ImageTags key={repository} repository={repository} tag={tag} showReference={previewPlatform} onChange={(next) => { setSelected(repository); onChange(repository + ":" + next); }} />}
@@ -593,6 +599,12 @@ function ContainerImageChoice({
 
   async function check(reference = value, completed = false, trigger?: HTMLButtonElement) {
     if (inFlight.current) return;
+    if (/[?#]|@.*\//.test(reference)) {
+      setError(tr("imagePrivateAddress"));
+      setBadReference(true);
+      imageInput.current?.focus();
+      return;
+    }
     inFlight.current = true;
     setReading(true);
     setError("");
@@ -602,7 +614,7 @@ function ContainerImageChoice({
       if (!found?.reference || typeof found.reference !== "string") throw new Error(tr("imageCheckError"));
       if (found.id) {
         if (trigger && document.activeElement === trigger) imageInput.current?.focus();
-        setResolution(undefined);
+        setResolution(found);
         setReadResult(false);
         onSelect(found.id);
         return;
@@ -695,6 +707,7 @@ function ContainerImageChoice({
     <ImagePicker
       value={value}
       inputRef={imageInput}
+      onCheck={!resolution && !selected ? () => void check() : undefined}
       onChange={change}
       hint="imageChoiceHint"
       disabled={busy}
@@ -704,6 +717,10 @@ function ContainerImageChoice({
       invalid={invalid || badReference}
       describedBy={invalid ? "container-image-error" : error ? "container-image-choice-error" : undefined}
     />
+    {selected && <p className="container-image-reference" role="status">
+      <span className="muted">{tr("imageSelected")}</span>{" "}
+      <strong>{resolution?.reference || value}</strong>
+    </p>}
     <details className="container-image-local">
       <summary>{tr("imageBrowseLocal")}</summary>
       {listError && <p role="status">{listError} <Button onClick={onRefresh}>{tr("refresh")}</Button></p>}

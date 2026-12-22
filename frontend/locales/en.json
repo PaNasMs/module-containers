@@ -322,6 +322,7 @@
   "imageCheck": "Check image",
   "imageCheckingLocal": "Checking for the image on this NAS…",
   "imageCheckError": "Couldn't check the image. Try again.",
+  "imagePrivateAddress": "Remove credentials, query parameters and fragments from the image address. Save credentials in the registry settings.",
   "imageNeedsDownload": "{{image}} needs to be downloaded to this NAS.",
   "imageDownload": "Download image",
   "imageRequestingDownload": "Requesting image download…",

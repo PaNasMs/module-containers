@@ -146,6 +146,13 @@ func TestRetryOwnershipEndsAfterProjectStart(t *testing.T) {
 	if err = os.Remove(fail); err != nil {
 		t.Fatal(err)
 	}
+	projects, err := e.inventory(nil)
+	if err != nil || len(projects) != 1 || projects[0].Editor == "compose" || !projects[0].Pending {
+		t.Fatal(projects, err)
+	}
+	if err = e.lifecycle(ctx, Action{Action: "project.restart", Revision: rev, Target: a.Target}); err == nil {
+		t.Fatal("restart skipped recovery of a pending creation")
+	}
 	if err = e.lifecycle(ctx, Action{Action: "project.start", Revision: rev, Target: a.Target}); err != nil {
 		t.Fatal(err)
 	}
