@@ -22,7 +22,7 @@ const (
 	msgProjectExists     = "Project already exists"
 	msgExternalProject   = "A Compose project with this name already exists outside this module"
 	msgImageReference    = "Invalid image reference"
-	msgImageUnavailable  = "Local image is unavailable; download it in Images first"
+	msgImageUnavailable  = "Local image is unavailable. Choose a different image or download it again."
 	msgImageIncompatible = "Local image architecture is incompatible or could not be verified"
 	msgPortInUse         = "NAS port %d/%s is already in use. Choose another NAS port."
 	msgPortRepeated      = "NAS port %d/%s is listed more than once"
@@ -37,7 +37,10 @@ const (
 	msgNetworkName       = "Invalid network name"
 )
 
-var userMessages = []string{msgNameRule, msgProjectNameRule, msgBusy, msgProjectExists, msgExternalProject, msgImageReference, msgImageUnavailable, msgImageIncompatible, msgPortInUse, msgPortRepeated, msgPortMapping, msgBindAddress, msgWebPort, msgEnvFormat, msgEnvInvalid, msgMountPath, msgHostFolder, msgVolumeName, msgNetworkName}
+const msgReservedLabel = "The label %s is reserved for managed applications."
+const msgPlanChanged = "The deployment plan changed. Check the project again."
+
+var userMessages = []string{msgPlanChanged, msgReservedLabel, msgMissingVariables, msgStorageUnknown, msgStorageChanged, msgProjectChanged, msgIdentityConflict, msgProjectUnreadable, msgNameRule, msgProjectNameRule, msgBusy, msgProjectExists, msgExternalProject, msgImageReference, msgImageUnavailable, msgImageIncompatible, msgPortInUse, msgPortRepeated, msgPortMapping, msgBindAddress, msgWebPort, msgEnvFormat, msgEnvInvalid, msgMountPath, msgHostFolder, msgVolumeName, msgNetworkName}
 
 // Problem is one issue the user can correct in the create form. Field is
 // name, image, ports (Index is the row), webPort or general.
@@ -128,9 +131,10 @@ func (e *Engine) preflight(ctx context.Context, a Action) []Problem {
 		return problems
 	}
 	exists := false
+	retry := nameRE.MatchString(a.Target) && allowedRetry(filepath.Join(e.root, "projects", a.Target), a)
 	if !nameRE.MatchString(a.Target) {
 		problems = append(problems, Problem{"name", 0, msgNameRule})
-	} else if _, err := os.Stat(filepath.Join(e.root, "projects", a.Target)); err == nil && !retryableCreate(filepath.Join(e.root, "projects", a.Target)) {
+	} else if _, err := os.Stat(filepath.Join(e.root, "projects", a.Target)); err == nil && !retry {
 		exists = true
 		problems = append(problems, Problem{"name", 0, msgProjectExists})
 	}
@@ -161,7 +165,7 @@ func (e *Engine) preflight(ctx context.Context, a Action) []Problem {
 	if e.docker == nil || e.docker.Call(ctx, "GET", "/containers/json?all=1", nil, &existing) != nil {
 		return problems
 	}
-	if retryableCreate(filepath.Join(e.root, "projects", a.Target)) {
+	if retry {
 		kept := problems[:0]
 		for _, problem := range problems {
 			if problem.Field == "ports" && problem.Index < len(a.Ports) && problem.Error == fmt.Sprintf(msgPortInUse, a.Ports[problem.Index].Published, a.Ports[problem.Index].Protocol) && ownsBinding(existing, a.Target, a.Ports[problem.Index]) {
@@ -171,7 +175,7 @@ func (e *Engine) preflight(ctx context.Context, a Action) []Problem {
 		}
 		problems = kept
 	}
-	if !exists && nameRE.MatchString(a.Target) && !retryableCreate(filepath.Join(e.root, "projects", a.Target)) {
+	if !exists && nameRE.MatchString(a.Target) && !retry {
 		for _, c := range existing {
 			if c.Labels["com.docker.compose.project"] == a.Target {
 				problems = append(problems, Problem{"name", 0, msgExternalProject})
@@ -260,6 +264,10 @@ func probePorts(ports []Binding) []PortProbe {
 
 // Failed first starts retain their data and can be reconciled by Compose on retry.
 func retryableCreate(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "workspace.json")); err == nil {
+		w, _, err := readProject(dir)
+		return err == nil && w.Pending && w.CreationID != "" && w.Form
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, "pending-create.json"))
 	var state struct {
 		Pending bool `json:"pending"`

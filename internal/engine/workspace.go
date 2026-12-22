@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,13 +26,19 @@ type projectDraft struct {
 	Directory string `json:"directory"`
 }
 type workspaceRevision struct {
+	Storage storageSet `json:"storage,omitempty"`
+	Form    bool       `json:"form,omitempty"`
 	projectDraft
 	ImageIDs   map[string]string `json:"imageIDs"`
 	ConfigHash string            `json:"configHash"`
 }
 type savedWorkspace struct {
-	Previous *workspaceRevision `json:"previous,omitempty"`
-	Pending  bool               `json:"pending,omitempty"`
+	ProjectID  string             `json:"projectId,omitempty"`
+	CreationID string             `json:"creationId,omitempty"`
+	Form       bool               `json:"form,omitempty"`
+	Storage    storageSet         `json:"storage,omitempty"`
+	Previous   *workspaceRevision `json:"previous,omitempty"`
+	Pending    bool               `json:"pending,omitempty"`
 
 	ImageIDs map[string]string `json:"imageIDs,omitempty"`
 	projectDraft
@@ -44,7 +52,9 @@ type servicePlan struct {
 	Change string   `json:"change"`
 }
 type projectPlan struct {
-	Rollback bool `json:"rollback"`
+	ProjectID    string   `json:"projectId,omitempty"`
+	ContainerIDs []string `json:"containerIds,omitempty"`
+	Rollback     bool     `json:"rollback"`
 
 	Images   []planImage   `json:"images"`
 	Services []servicePlan `json:"services"`
@@ -68,6 +78,7 @@ func readProject(dir string) (savedWorkspace, string, error) {
 		return w, "", err
 	}
 	err = json.Unmarshal(data, &w.Config)
+	w.Form = true
 	w.Compose = strings.ReplaceAll(string(data), "$", "$$")
 	return w, fingerprint(data), err
 }
@@ -124,6 +135,26 @@ func checkSource(source, env string) error {
 
 var envKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*$`)
 
+func projectMembers(name, id, revision string, observed []Container) ([]string, error) {
+	if err := checkOwnership(name, id, observed); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, c := range observed {
+		if c.Labels[composeProject] != name {
+			continue
+		}
+		if revision == "" {
+			return nil, errors.New(msgExternalProject)
+		}
+		if !oneOff(c) {
+			ids = append(ids, c.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
 func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, projectPlan, error) {
 	var plan projectPlan
 	w := savedWorkspace{projectDraft: projectDraft{a.Compose, a.Env, a.Directory}}
@@ -136,7 +167,15 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 		return w, plan, err
 	}
 	if revision != a.Revision {
-		return w, plan, errors.New("Project changed. Reopen the editor and review your changes.")
+		return w, plan, errors.New(msgProjectChanged)
+	}
+	w.ProjectID = previous.ProjectID
+	w.Form = a.Action == "image.create" || a.Action == "project.save"
+	if a.Action == "project.save" && (!previous.Form || a.Revision == "" || a.Refresh || a.Rollback) {
+		return w, plan, errors.New(msgProjectChanged)
+	}
+	if a.Action == "image.create" {
+		w.CreationID = a.ID
 	}
 	if a.Refresh && (revision == "" || a.Rollback) {
 		return w, plan, errors.New("Only existing projects can refresh images")
@@ -149,6 +188,7 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 		a.Compose, a.Env, a.Directory = restore.Compose, restore.Env, restore.Directory
 		w.projectDraft = restore.projectDraft
 		w.ImageIDs = restore.ImageIDs
+		w.Form = restore.Form
 		plan.Rollback = true
 	}
 	if err := checkSource(a.Compose, a.Env); err != nil {
@@ -158,10 +198,10 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 	if err = e.docker.Call(ctx, "GET", "/containers/json?all=1", nil, &existing); err != nil {
 		return w, plan, err
 	}
-	for _, c := range existing {
-		if c.Labels["com.docker.compose.project"] == a.Target && revision == "" {
-			return w, plan, errors.New(msgExternalProject)
-		}
+	plan.ProjectID = previous.ProjectID
+	plan.ContainerIDs, err = projectMembers(a.Target, w.ProjectID, revision, existing)
+	if err != nil {
+		return w, plan, err
 	}
 	var info struct{ DockerRootDir, OSType, Architecture string }
 	if err = e.docker.Call(ctx, "GET", "/info", nil, &info); err != nil {
@@ -199,17 +239,28 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 	}
 	raw, err := composeConfig(ctx, staging, "docker", "compose", "--env-file", environment, "--project-name", a.Target, "--project-directory", base, "-f", source, "config", "--format", "json")
 	if err != nil {
-		return w, plan, fmt.Errorf("Compose validation failed: %w", err)
+		return w, plan, err
 	}
 	if json.Unmarshal([]byte(raw), &w.Config) != nil {
 		return w, plan, errors.New("Could not read the resolved Compose configuration")
 	}
 	delete(w.Config, "name")
+	// Compose config escapes literal dollars for reuse as input. Keep the resolved
+	// form values unescaped here and escape once when writing the runtime file.
+	replaceDollars(w.Config, "$$", "$")
 	if err = validateCompose(w.Config, info.DockerRootDir, e.root); err != nil {
 		return w, plan, err
 	}
 	if a.Rollback && previous.Previous.ConfigHash != fingerprint(w.Config) {
 		return w, plan, errors.New(msgRollbackChanged)
+	}
+	expected := previous.Storage
+	if a.Rollback {
+		expected = previous.Previous.Storage
+	}
+	w.Storage, err = e.storageFor(ctx, w.Config, expected)
+	if err != nil {
+		return w, plan, err
 	}
 	prior, _ := previous.Config["services"].(map[string]any)
 	services := w.Config["services"].(map[string]any)
@@ -282,7 +333,6 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 			plan.Services = append(plan.Services, servicePlan{Name: name, Change: "orphan"})
 		}
 	}
-	sort.Slice(plan.Services, func(i, j int) bool { return plan.Services[i].Name < plan.Services[j].Name })
 	if a.Rollback {
 		services, err = pinnedServices(services, w.ImageIDs)
 		if err != nil {
@@ -306,7 +356,8 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 			plan.Services[i].Change = "update"
 		}
 	}
-	plan.Token = fingerprint([]any{w, a.Target, revision, plan.Images, a.Rollback, a.Refresh})
+	reconcileServices(&plan, a.Target, services, existing)
+	plan.Token = fingerprint([]any{w, a.Target, revision, plan.Images, plan.Services, plan.ContainerIDs, a.Rollback, a.Refresh})
 	return w, plan, nil
 }
 
@@ -316,8 +367,8 @@ func (e *Engine) applyProject(ctx context.Context, a Action) error {
 	if err != nil {
 		return err
 	}
-	if plan.Token != a.Plan {
-		return errors.New("The deployment plan changed. Check the project again.")
+	if a.Action != "image.create" && plan.Token != a.Plan {
+		return errors.New(msgPlanChanged)
 	}
 	ids, err := e.resolveProjectImages(ctx, a.ID, plan.Images)
 	if err != nil {
@@ -332,11 +383,23 @@ func (e *Engine) applyProject(ctx context.Context, a Action) error {
 		return err
 	}
 	if revision != a.Revision {
-		return errors.New("Project changed. Reopen the editor and review your changes.")
+		return errors.New(msgProjectChanged)
+	}
+	recoverPins(&prior)
+	if retryableCreate(dir) {
+		prior.Pending = true
 	}
 	w.Previous = previousRevision(prior, w)
-	if err = os.MkdirAll(dir, 0700); err != nil {
+	var observed []Container
+	if err = e.docker.Call(ctx, "GET", "/containers/json?all=1", nil, &observed); err != nil {
 		return err
+	}
+	idsNow, err := projectMembers(a.Target, w.ProjectID, revision, observed)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(idsNow, plan.ContainerIDs) {
+		return errors.New(msgPlanChanged)
 	}
 	e.stage(a.ID, "Starting services from local images")
 	return e.launchWorkspace(ctx, a.Target, w)
@@ -357,7 +420,7 @@ func previousRevision(prior, next savedWorkspace) *workspaceRevision {
 	if prior.projectDraft == next.projectDraft && maps.Equal(prior.ImageIDs, next.ImageIDs) && fingerprint(prior.Config) == fingerprint(next.Config) {
 		return prior.Previous
 	}
-	return &workspaceRevision{prior.projectDraft, prior.ImageIDs, fingerprint(prior.Config)}
+	return &workspaceRevision{projectDraft: prior.projectDraft, ImageIDs: prior.ImageIDs, ConfigHash: fingerprint(prior.Config), Storage: prior.Storage, Form: prior.Form}
 }
 
 func pinnedServices(services map[string]any, ids map[string]string) (map[string]any, error) {
@@ -378,7 +441,22 @@ func pinnedServices(services map[string]any, ids map[string]string) (map[string]
 }
 func (e *Engine) launchWorkspace(ctx context.Context, name string, w savedWorkspace) error {
 	path := filepath.Join(e.root, "projects", name, "workspace.json")
+	if w.ProjectID == "" {
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return err
+		}
+		w.ProjectID = hex.EncodeToString(id[:])
+	}
+	storage, err := e.storageFor(ctx, w.Config, w.Storage)
+	if err != nil {
+		return err
+	}
+	w.Storage = storage
 	w.Pending = true
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
 	if err := atomic(path, w); err != nil {
 		return err
 	}
@@ -386,21 +464,30 @@ func (e *Engine) launchWorkspace(ctx context.Context, name string, w savedWorksp
 		return err
 	}
 	w.Pending = false
-	return atomic(path, w)
+	w.CreationID = ""
+	if err := atomic(path, w); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(filepath.Dir(path), "pending-create.json")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // Compose interpolates string values again when loading the resolved runtime document.
-func literalConfig(value any) any {
+func literalConfig(value any) any { return replaceDollars(value, "$", "$$") }
+
+func replaceDollars(value any, from, to string) any {
 	switch v := value.(type) {
 	case string:
-		return strings.ReplaceAll(v, "$", "$$")
+		return strings.ReplaceAll(v, from, to)
 	case map[string]any:
 		for k, entry := range v {
-			v[k] = literalConfig(entry)
+			v[k] = replaceDollars(entry, from, to)
 		}
 	case []any:
 		for i, entry := range v {
-			v[i] = literalConfig(entry)
+			v[i] = replaceDollars(entry, from, to)
 		}
 	}
 	return value

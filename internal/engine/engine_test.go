@@ -612,11 +612,13 @@ func TestRetryFailedFirstStartPreservesProjectData(t *testing.T) {
 		docker[k] = v
 	}
 	docker["/info"] = `{"OSType":"linux","Architecture":"x86_64","DockerRootDir":"/var/lib/docker"}`
+	docker["/images/nginx/json"] = `{"Id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Os":"linux","Architecture":"amd64"}`
+	docker["/images/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/json"] = docker["/images/nginx/json"]
 	e := stubEngine(t, docker)
 	bin := t.TempDir()
 	failure := filepath.Join(bin, "fail")
 	os.WriteFile(failure, []byte("fail"), 0600)
-	script := "#!/bin/sh\ncase \" $* \" in\n*' config '*) echo '{\"services\":{\"app\":{\"image\":\"nginx\"}}}';;\n*) test ! -f '" + failure + "';;\nesac\n"
+	script := "#!/bin/sh\ncase \" $* \" in\n*' config '*) cat compose.yaml;;\n*) test ! -f '" + failure + "';;\nesac\n"
 	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}

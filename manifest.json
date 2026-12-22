@@ -2,7 +2,7 @@
   "id": "containers",
   "title": "Containers and applications",
   "description": "Docker container management, shared networks and storage settings.",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "api": 1,
   "widgets": {"containers:shortcut": [1, 1]},
   "core": ">=0.2.27,<0.3.0",

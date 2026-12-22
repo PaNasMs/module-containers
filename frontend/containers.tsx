@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useBlocker } from "react-router-dom";
@@ -10,6 +10,7 @@ import {
   mdiCodeBraces,
   mdiRefresh,
   mdiPlay,
+  mdiPause,
   mdiStop,
   mdiRestart,
   mdiDeleteOutline,
@@ -38,14 +39,14 @@ import {
 } from "@panasms/ui";
 import { request } from "@panasms/client";
 import { registerModule, type BackgroundIndicatorProps } from "@panasms/runtime";
-import { registerTranslations, registerServerMessages, translator } from "@panasms/i18n";
+import { locale, registerTranslations, registerServerMessages, translator } from "@panasms/i18n";
 import en from "./locales/en.json";
 import ru from "./locales/ru.json";
 import uk from "./locales/uk.json";
 import "./containers.css";
 import {Console, Registries} from "./controls";
 import {Modal} from "./container-dialog";
-import {ComposeEditor} from "./compose-editor";
+import {BackupImpact, ComposeEditor} from "./compose-editor";
 registerTranslations("containers", { en, ru, uk });
 const tr = translator("containers");
 registerServerMessages("containers", Object.entries(en).filter(([key]) => key.startsWith("recovery.") || key.startsWith("server.")).map(([key, value]) => ({ key, en: value })));
@@ -57,6 +58,9 @@ type Container = {
   Image: string;
   State: string;
   Status: string;
+  HealthStatus?: string;
+  ExitCode?: number;
+  OOMKilled?: boolean;
   Labels: Record<string, string>;
   Ports: {
     IP: string;
@@ -66,6 +70,15 @@ type Container = {
   }[];
 };
 type PlatformCheck = { host: {os:string;architecture:string;variant?:string}; platforms: {os:string;architecture:string;variant?:string}[]; status: string };
+type Project = {
+  name: string;
+  editor?: string;
+  services?: { name: string; replicas: number }[];
+  pending?: boolean;
+  problem?: string;
+  projectId?: string;
+  revision?: string;
+};
 type State = {
   engine: {
     engine: string;
@@ -79,7 +92,7 @@ type State = {
     dataRoot: string;
   };
   containers: Container[];
-  projects: { name: string;editor?:string }[];
+  projects: Project[];
   images: { Id: string; RepoTags: string[]; Size: number; platformCheck?: PlatformCheck }[];
   networks: { Id: string; Name: string; Driver: string }[];
   volumes: { Name: string; Driver: string }[];
@@ -173,16 +186,18 @@ function operationID() {
 function ActionIcon({
   icon,
   label,
+  shortLabel,
   onClick,
   disabled = false,
 }: {
   icon: string;
   label: string;
+  shortLabel?: string;
   onClick: () => void;
   disabled?: boolean;
 }) {
   return (
-    <Button title={label} onClick={onClick} disabled={disabled}>
+    <Button title={label} data-action-label={shortLabel} onClick={onClick} disabled={disabled}>
       <Icon path={icon} />
     </Button>
   );
@@ -298,10 +313,12 @@ function TaskContribution() {
 function Confirmation({
   a,
   name,
+  disabled = false,
   onClose,
 }: {
   a: Action;
   name: string;
+  disabled?: boolean;
   onClose: () => void;
 }) {
   const [error, setError] = useState("");
@@ -309,6 +326,7 @@ function Confirmation({
   const q = useQueryClient();
   const id = useRef(operationID());
   async function submit() {
+    if (disabled || busy) return;
     setBusy(true);
     setError("");
     try {
@@ -325,10 +343,11 @@ function Confirmation({
   const isRemove = a.action.endsWith(".remove");
   const moving = a.action === "storage.move";
   const recovering = a.action === "storage.recover";
+  const label = a.action.startsWith("project.") ? tr(a.action, { name }) : `${actionLabel(a.action)} · ${name}`;
   return (
     <Modal
       compact
-      title={`${actionLabel(a.action)} · ${name}`}
+      title={label}
       busy={busy}
       close={onClose}
       footer={
@@ -338,9 +357,10 @@ function Confirmation({
           </Button>
           <Button
             className={isRemove ? "danger" : "primary"}
+            disabled={disabled}
             onClick={() => void submit()}
           >
-            {actionLabel(a.action)} · {name}
+            {label}
           </Button>
         </>
       }
@@ -360,13 +380,14 @@ function Confirmation({
                   : a.action === "container.remove"
                     ? "containerWarning"
                     : a.action === "project.remove"
-                      ? "applicationWarning"
+                      ? "project.removeWarning"
                       : "resourceWarning"
                 : a.action.endsWith(".restart")
                   ? "restartHint"
                   : "stopHint",
         )}
       </p>
+      {disabled && <Notice>{tr("inventory.changesUnavailable")}</Notice>}
       {error && <Notice error>{error}</Notice>}
     </Modal>
   );
@@ -424,7 +445,7 @@ function RemotePlatform({ image }: { image: string }) {
     {check.isError && <Button onClick={()=>void check.refetch()}>{tr("refresh")}</Button>}
   </div>;
 }
-function ImageTags({ repository, tag, onChange }: { repository: string; tag: string; onChange: (tag: string) => void }) {
+function ImageTags({ repository, tag, onChange, showReference }: { repository: string; tag: string; onChange: (tag: string) => void; showReference: boolean }) {
   const hub = /^(?:docker\.io\/)?(?:[a-z0-9][a-z0-9_-]*\/)?[a-z0-9][a-z0-9_.-]*$/.test(repository);
   const [manual, setManual] = useState(false);
   const tags = useInfiniteQuery({
@@ -448,18 +469,33 @@ function ImageTags({ repository, tag, onChange }: { repository: string; tag: str
     {tags.isFetching && <p className="muted" role="status">{tr("tagsLoading")}</p>}
     {hub && tags.isError && <p role="status">{tr("tagsError")}</p>}
     {hub && tags.hasNextPage && <Button disabled={tags.isFetchingNextPage} onClick={() => void tags.fetchNextPage()}>{tr("tagsMore")}</Button>}
-    <p className="container-image-reference"><span className="muted">{tr("imageSelected")}</span> <strong>{repository}:{tag}</strong></p>
+    {showReference && <p className="container-image-reference"><span className="muted">{tr("imageSelected")}</span> <strong>{repository}:{tag}</strong></p>}
   </div>;
 }
-function ImagePicker({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+function ImagePicker({
+  value, onChange, hint = "imageSearchHint", disabled = false, browse = true,
+  previewPlatform = true, tagReference, invalid = false, describedBy, inputRef,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  hint?: string;
+  disabled?: boolean;
+  browse?: boolean;
+  previewPlatform?: boolean;
+  tagReference?: string;
+  invalid?: boolean;
+  describedBy?: string;
+  inputRef?: import("react").RefObject<HTMLInputElement | null>;
+}) {
   const [term, setTerm] = useState("");
   const [selected, setSelected] = useState("");
   const input = value.trim();
-  const colon = input.lastIndexOf(":");
-  const hasTag = !input.includes("@") && colon > input.lastIndexOf("/");
-  const repository = hasTag ? input.slice(0,colon) : input;
-  const tag = hasTag ? input.slice(colon+1) : "latest";
-  const searchable = input.length >= 2 && input.length <= 100 && /^[a-zA-Z0-9][a-zA-Z0-9_/-]*$/.test(input) && input !== selected;
+  const reference = tagReference || input;
+  const colon = reference.lastIndexOf(":");
+  const hasTag = !reference.includes("@") && colon > reference.lastIndexOf("/");
+  const repository = hasTag ? reference.slice(0, colon) : reference;
+  const tag = hasTag ? reference.slice(colon + 1) : "latest";
+  const searchable = browse && !disabled && input.length >= 2 && input.length <= 100 && /^[a-zA-Z0-9][a-zA-Z0-9_/-]*$/.test(input) && input !== selected;
   useEffect(() => {
     setTerm("");
     if (!searchable) return;
@@ -475,12 +511,12 @@ function ImagePicker({ value, onChange }: { value: string; onChange: (value: str
   });
   const visible = searchable && term === input;
   return <div className="container-image-picker">
-    <label className="field">{tr("image")}
-      <input value={value} onChange={(e) => { setSelected(""); onChange(e.target.value); }} placeholder="nginx, postgres, ghcr.io/owner/image:tag" autoComplete="off" maxLength={255} aria-describedby="container-image-hint" />
-      <small id="container-image-hint">{tr("imageSearchHint")}</small>
+    <label className="field"><span id="container-image-label">{tr("image")}</span>
+      <input ref={inputRef} value={value} onChange={(e) => { setSelected(""); onChange(e.target.value); }} placeholder="nginx, ghcr.io/owner/image:tag" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={512} readOnly={disabled} aria-labelledby="container-image-label" aria-invalid={invalid || undefined} aria-describedby={["container-image-hint", describedBy].filter(Boolean).join(" ")} />
+      <small id="container-image-hint">{tr(hint)}</small>
     </label>
-    {(selected || hasTag || (input.includes(".") && input.includes("/"))) && !input.includes("@") && <ImageTags key={repository} repository={repository} tag={tag} onChange={(next) => { setSelected(repository); onChange(repository + ":" + next); }} />}
-    {input && (selected || hasTag || input.includes("@") || (input.includes(".") && input.includes("/"))) && !input.endsWith(":") && <RemotePlatform image={input} />}
+    {!disabled && (tagReference || (browse && (selected || hasTag || (previewPlatform && input.includes(".") && input.includes("/"))))) && !reference.includes("@") && <ImageTags key={repository} repository={repository} tag={tag} showReference={previewPlatform} onChange={(next) => { setSelected(repository); onChange(repository + ":" + next); }} />}
+    {!disabled && (tagReference || (previewPlatform && (selected || hasTag || input.includes("@") || (input.includes(".") && input.includes("/"))))) && reference && !reference.endsWith(":") && <RemotePlatform image={reference} />}
     {searchable && (!visible || results.isFetching) && <p role="status" className="muted">{tr("imageSearching")}</p>}
     {visible && results.isError && <div role="status"><p>{tr("imageSearchError")}</p><Button onClick={() => void results.refetch()}>{tr("refresh")}</Button></div>}
     {visible && results.isSuccess && !results.isFetching && <>
@@ -494,6 +530,221 @@ function ImagePicker({ value, onChange }: { value: string; onChange: (value: str
     </>}
   </div>;
 }
+
+type ImageResolution = { reference: string; id?: string };
+type ImageDownload = { id: string; reference: string; accepted: boolean };
+const imageDownloads = new Map<string, ImageDownload>();
+const errorStatus = (error: unknown) =>
+  typeof error === "object" && error !== null && "status" in error ? error.status : undefined;
+
+function ContainerImageChoice({
+  images, selected, loading, listError, onRefresh, onSelect, onDirty, onSubmitting, invalid,
+}: {
+  images: State["images"];
+  selected: string;
+  loading: boolean;
+  listError?: string;
+  onRefresh: () => void;
+  onSelect: (id: string) => void;
+  onDirty?: (dirty: boolean) => void;
+  onSubmitting?: (busy: boolean) => void;
+  invalid: boolean;
+}) {
+  const [value, setValue] = useState(() => images.find(image => image.Id === selected)?.RepoTags?.find(tag => tag !== "<none>:<none>") || selected);
+  const initialValue = useRef(value);
+  const [resolution, setResolution] = useState<ImageResolution>();
+  const [attempt, setAttempt] = useState<ImageDownload>();
+  const [reading, setReading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const [badReference, setBadReference] = useState(false);
+  const [readResult, setReadResult] = useState(false);
+  const inFlight = useRef(false);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const cache = useQueryClient();
+  const job = useQuery({
+    queryKey: ["containers", "image-download", attempt?.id],
+    queryFn: async () => {
+      if (!attempt) throw new Error(tr("imageDownloadUnknown"));
+      const current = await api<Job>("jobs?id=" + encodeURIComponent(attempt.id));
+      if (current?.id !== attempt.id || current.action !== "image.pull" || current.target !== attempt.reference ||
+          !["queued", "running", "succeeded", "failed", "cancelled", "interrupted"].includes(current.status)) {
+        throw new Error(tr("imageDownloadUnknown"));
+      }
+      return current;
+    },
+    enabled: !!attempt && !submitting,
+    networkMode: "always",
+    retry: false,
+    refetchOnReconnect: true,
+    refetchInterval: query => query.state.error && errorStatus(query.state.error) === 404 ? false : 1500,
+    gcTime: 0,
+  });
+
+  function change(value: string, id = "") {
+    setValue(value);
+    setResolution(undefined);
+    setReadResult(false);
+    setBadReference(false);
+    setError("");
+    onSelect(id);
+    onDirty?.(value !== initialValue.current);
+  }
+
+  async function check(reference = value, completed = false, trigger?: HTMLButtonElement) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setReading(true);
+    setError("");
+    setBadReference(false);
+    try {
+      const found = await api<ImageResolution>("images/resolve?image=" + encodeURIComponent(reference.trim()));
+      if (!found?.reference || typeof found.reference !== "string") throw new Error(tr("imageCheckError"));
+      if (found.id) {
+        if (trigger && document.activeElement === trigger) imageInput.current?.focus();
+        setResolution(undefined);
+        setReadResult(false);
+        onSelect(found.id);
+        return;
+      }
+      if (completed) throw new Error(tr("imageDownloadedUnavailable"));
+      setResolution(found);
+      const pending = imageDownloads.get(found.reference);
+      if (pending) setAttempt(pending);
+      else {
+        const running = (cache.getQueryData<Job[]>(jobsKey) ?? []).find(job =>
+          job.action === "image.pull" && job.target === found.reference && ["queued", "running"].includes(job.status));
+        if (running) setAttempt({ id: running.id, reference: found.reference, accepted: true });
+      }
+    } catch (e) {
+      setError((e as Error).message);
+      setBadReference(errorStatus(e) === 400);
+      if (errorStatus(e) === 400 && trigger && document.activeElement === trigger) imageInput.current?.focus();
+    } finally {
+      setReading(false);
+      inFlight.current = false;
+    }
+  }
+
+  async function download(download: ImageDownload) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    imageInput.current?.focus();
+    setSubmitting(true);
+    onSubmitting?.(true);
+    setError("");
+    imageDownloads.set(download.reference, download);
+    setAttempt(download);
+    const accept = () => {
+      const accepted = { ...download, accepted: true };
+      imageDownloads.set(download.reference, accepted);
+      setAttempt(accepted);
+    };
+    try {
+      const result = await api<Job>("action", {
+        id: download.id,
+        action: "image.pull",
+        target: download.reference,
+        image: download.reference,
+        displayName: download.reference,
+        ifMissing: true,
+      });
+      if (result?.id === download.id) accept();
+    } catch (e) {
+      const status = errorStatus(e);
+      if (typeof status === "number" && status >= 400 && status < 500 && status !== 408) {
+        imageDownloads.delete(download.reference);
+        setAttempt(undefined);
+        setError((e as Error).message);
+      }
+    } finally {
+      void cache.invalidateQueries({ queryKey: jobsKey });
+      void cache.invalidateQueries({ queryKey: ["containers", "image-download", download.id] });
+      setSubmitting(false);
+      onSubmitting?.(false);
+      inFlight.current = false;
+    }
+  }
+
+  useEffect(() => {
+    if (submitting || !attempt || job.isError || !job.data) return;
+    if (job.data.status === "running" || job.data.status === "queued") {
+      if (attempt.accepted) return;
+      const accepted = { ...attempt, accepted: true };
+      imageDownloads.set(attempt.reference, accepted);
+      setAttempt(accepted);
+      return;
+    }
+    if (!["succeeded", "failed", "cancelled", "interrupted"].includes(job.data.status)) return;
+    imageDownloads.delete(attempt.reference);
+    setAttempt(undefined);
+    if (job.data.status === "succeeded") {
+      setReadResult(true);
+      void cache.invalidateQueries({ queryKey: stateKey });
+      void check(attempt.reference, true);
+    } else {
+      setError(job.data.error || tr("imageDownloadFailed", { image: attempt.reference }));
+    }
+  }, [attempt, job.data, job.isError, submitting]);
+
+  const busy = reading || submitting || !!attempt;
+  const unknown = !!attempt && job.isError;
+  const canRepeat = unknown && !attempt.accepted && errorStatus(job.error) === 404;
+  const retryResult = readResult && !selected ? resolution : undefined;
+  return <section className="container-image-choice">
+    <ImagePicker
+      value={value}
+      inputRef={imageInput}
+      onChange={change}
+      hint="imageChoiceHint"
+      disabled={busy}
+      browse={!selected && !resolution}
+      previewPlatform={false}
+      tagReference={!selected && !readResult ? resolution?.reference : undefined}
+      invalid={invalid || badReference}
+      describedBy={invalid ? "container-image-error" : error ? "container-image-choice-error" : undefined}
+    />
+    <details className="container-image-local">
+      <summary>{tr("imageBrowseLocal")}</summary>
+      {listError && <p role="status">{listError} <Button onClick={onRefresh}>{tr("refresh")}</Button></p>}
+      {loading && <p role="status">{tr("loading")}</p>}
+      {!loading && !listError && !images.length && <p>{tr("imageNoLocal")}</p>}
+      {!!images.length && <label className="field">{tr("localImage")}
+        <select value={selected} disabled={busy} onChange={(event) => {
+          const image = images.find(item => item.Id === event.target.value);
+          if (image) change(image.RepoTags?.find(tag => tag !== "<none>:<none>") || image.Id, image.Id);
+        }}>
+          <option value="" disabled>{tr("selectImage")}</option>
+          {images.map(image => <option key={image.Id} value={image.Id} disabled={image.platformCheck?.status === "incompatible"}>
+            {image.RepoTags?.filter(tag => tag !== "<none>:<none>").join(", ") || `${tr("untagged")} · ${image.Id.replace(/^sha256:/, "").slice(0, 12)}`} · {image.platformCheck?.platforms.map(platform => [platform.os, platform.architecture, platform.variant].filter(Boolean).join("/")).join(", ") || tr("platform.unknown")}{image.platformCheck?.status === "incompatible" ? " · " + tr("platform.incompatible") : ""}
+          </option>)}
+        </select>
+      </label>}
+    </details>
+    {!selected && resolution && !busy && !readResult && <p className="container-image-reference">{tr("imageNeedsDownload", { image: resolution.reference })}</p>}
+    <div role="status">
+      {reading && tr(readResult ? "imageLoadingConfig" : "imageCheckingLocal")}
+      {attempt && !submitting && (unknown ? tr("imageDownloadUnknown") : tr(job.data?.status === "queued" ? "imageQueued" : attempt.accepted || job.data ? "imageDownloading" : "imageCheckingDownload", { image: attempt.reference }))}
+    </div>
+    {attempt?.accepted && !submitting && <p className="container-image-reference muted">{tr("imageDownloadContinues")}</p>}
+    {error && <p role="alert" className="error-text" id={invalid ? undefined : "container-image-choice-error"}>{error}</p>}
+    <div className="container-image-choice-actions">
+      {!selected && !attempt && <Button
+        disabled={!value.trim()}
+        aria-disabled={reading || undefined}
+        onClick={(event) => {
+          if (reading) return;
+          if (retryResult) void check(retryResult.reference, true, event.currentTarget);
+          else if (resolution) void download({ id: operationID(), reference: resolution.reference, accepted: false });
+          else void check(value, false, event.currentTarget);
+        }}
+      >{tr(retryResult ? "retry" : resolution ? error ? "imageRetryDownload" : "imageDownload" : "imageCheck")}</Button>}
+      {unknown && !submitting && <Button disabled={job.isFetching} onClick={() => void job.refetch()}>{tr("imageCheckDownload")}</Button>}
+      {canRepeat && !submitting && <Button onClick={() => void download(attempt)}>{tr("imageRetryDownload")}</Button>}
+      {unknown && !submitting && <Button onClick={() => { imageInput.current?.focus(); setAttempt(undefined); change(""); }}>{tr("imageChooseDifferent")}</Button>}
+    </div>
+  </section>;
+}
 // taken: the container port number the backend replaced because it is in use on the NAS (local hint, never sent).
 type PortDraft = {host:string;container:number;published:number;protocol:string;taken?:number};
 type PortProbe = {free:boolean;suggested?:number};
@@ -502,7 +753,16 @@ const wirePort = ({host,container,published,protocol}:PortDraft) => ({host,conta
 type MountDraft = {source:string;target:string;readOnly:boolean};
 type LocalConfig = {id:string; platformCheck:PlatformCheck; ports:PortDraft[];environment:Record<string,string>;volumes:string[];addresses:string[]};
 type EditorSeed = {cpuPercent:number;memoryMiB:number;image:string; ports:PortDraft[]; environment:Record<string,string>; mounts:MountDraft[]; webPort:number; network:string};
-function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{onChange:(value:Action|null)=>void;initial?:EditorSeed;imageLocked?:boolean;problems?:Problem[]}) {
+function LocalImageEditor({
+  onChange, initial, imageLocked = !!initial, problems = [], onImageDirty, onImageSubmitting,
+}: {
+  onChange: (value: Action | null) => void;
+  initial?: EditorSeed;
+  imageLocked?: boolean;
+  problems?: Problem[];
+  onImageDirty?: (dirty: boolean) => void;
+  onImageSubmitting?: (busy: boolean) => void;
+}) {
   const state=useStateData();
   const [selected,setSelected]=useState(initial?.image ?? "");
   const [config,setConfig]=useState<LocalConfig|null>(null);
@@ -518,7 +778,7 @@ function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{
   // gcTime 0: proposed NAS ports reflect what is free when the form opens, not an earlier answer.
   const detail=useQuery({queryKey:["containers","image-config",selected],queryFn:()=>api<LocalConfig>("images/config?image="+encodeURIComponent(selected)),enabled:!!selected,retry:false,staleTime:Infinity,gcTime:0,refetchOnWindowFocus:false});
   useEffect(()=>{
-    if (!detail.data || detail.data.id!==selected) return;
+    if (!detail.data || detail.data.id!==selected || config?.id===selected) return;
     const seed=initial&&initial.image===selected?initial:undefined;
     setTouchedLimits({cpu:false,memory:false});
     setCPU(String(seed?.cpuPercent||""));setMemory(String(seed?.memoryMiB||""));
@@ -557,11 +817,25 @@ function LocalImageEditor({onChange,initial,imageLocked=!!initial,problems=[]}:{
   function mount(index:number,patch:Partial<MountDraft>){setMounts(rows=>rows.map((row,i)=>i===index?{...row,...patch}:row))}
   if(folder!==null)return <div><Button onClick={()=>setFolder(null)}>{tr("cancel")}</Button><FolderPicker policy="share" initialPath={mounts[folder].source} onChoose={source=>{mount(folder,{source});setFolder(null)}}/></div>;
   return <>
-    <label className="field">{tr("localImage")}<select disabled={imageLocked} value={selected} aria-invalid={problem("image").length>0||undefined} aria-describedby={problem("image").length?"container-image-error":undefined} onChange={e=>{setConfig(null);setSelected(e.target.value)}}><option value="">{tr("selectImage")}</option>{state.data?.images.map(image=><option key={image.Id} value={image.Id} disabled={image.platformCheck?.status==="incompatible"}>{image.RepoTags?.filter(t=>t!=="<none>:<none>").join(", ")||tr("untagged")} · {image.platformCheck?.platforms.map(p=>p.os+"/"+p.architecture).join(", ")||tr("platform.unknown")}{image.platformCheck?.status==="incompatible"?" · "+tr("platform.incompatible"):""}</option>)}</select><small>{tr("localImageHint")}</small></label>
+    {imageLocked ? (
+      <label className="field">{tr("localImage")}<select disabled value={selected}>{state.data?.images.map(image=><option key={image.Id} value={image.Id}>{image.RepoTags?.filter(t=>t!=="<none>:<none>").join(", ")||tr("untagged")}</option>)}</select></label>
+    ) : (
+      <ContainerImageChoice
+        images={state.data?.images ?? []}
+        selected={selected}
+        loading={state.isPending}
+        listError={state.error?.message}
+        onRefresh={() => void state.refetch()}
+        onSelect={setSelected}
+        onDirty={onImageDirty}
+        onSubmitting={onImageSubmitting}
+        invalid={problem("image").length > 0}
+      />
+    )}
     {problem("image").length>0&&<p className="error-text" id="container-image-error">{problem("image").map(p=>p.error).join(" ")}</p>}
-    {state.error&&<Notice error>{state.error.message}</Notice>}
-    {detail.isFetching&&<p role="status">{tr("loading")}</p>}
-    {detail.error&&<Notice error>{detail.error.message}</Notice>}
+    {imageLocked&&state.error&&<Notice error>{state.error.message}</Notice>}
+    {detail.isFetching&&<p role="status">{tr("imageLoadingConfig")}</p>}
+    {detail.error&&<div><Notice error>{detail.error.message}</Notice><Button onClick={()=>void detail.refetch()}>{tr("retry")}</Button></div>}
     {config&&config.id===selected&&<>
       <PlatformStatus check={config.platformCheck}/>
 
@@ -608,12 +882,14 @@ function Create({
   kind,
   name = "",
   seed,
+  retryId,
   onAccepted,
   onClose,
 }: {
   kind: string;
   name?: string;
   seed?: Action;
+  retryId?: string;
   onAccepted?: (draft: CreateDraft) => void;
   onClose: () => void;
 }) {
@@ -646,15 +922,17 @@ function Create({
   const [image, setImage] = useState("");
   const [imageAction, setImageAction] = useState<Action|null>(null);
   const [busy, setBusy] = useState(false);
+  const [imageDirty, setImageDirty] = useState(false);
+  const [imageSubmitting, setImageSubmitting] = useState(false);
   const [error, setError] = useState("");
   const q = useQueryClient();
   const state = useStateData();
   const id = useRef(operationID());
-  const dirty = !!(target !== name || image || imageAction);
+  const dirty = !!(target !== name || image || imageAction || imageDirty);
   async function submit() {
     setError("");
     let a: Action = { action: kind + ".create", target };
-    if (kind === "image") { if (!imageAction) return; a = {...imageAction, target}; }
+    if (kind === "image") { if (!imageAction || imageSubmitting) return; a = {...imageAction, target, retryId}; }
     if (kind === "pull") a = { action: "image.pull", target: image, image };
     setBusy(true);
     try {
@@ -697,8 +975,8 @@ function Create({
             )
       }
       close={onClose}
-      busy={busy}
-      message={checking ? tr("checking") : undefined}
+      busy={busy || imageSubmitting}
+      message={checking ? tr("checking") : imageSubmitting ? tr("imageRequestingDownload") : undefined}
       dirty={dirty}
       footer={
           <>
@@ -708,7 +986,7 @@ function Create({
             <Button
               className="primary"
               onClick={() => void submit()}
-              disabled={(kind !== "pull" && !/^[a-z][a-z0-9_-]{1,47}$/.test(target)) || busy || (kind === "pull" && (!image.trim() || image.endsWith(":"))) || (kind === "image" && !imageAction)}
+              disabled={(kind !== "pull" && !/^[a-z][a-z0-9_-]{1,47}$/.test(target)) || busy || imageSubmitting || (kind === "pull" && (!image.trim() || image.endsWith(":"))) || (kind === "image" && !imageAction)}
             >
               {tr(kind === "pull" ? "pull" : "apply")}
             </Button>
@@ -750,7 +1028,7 @@ function Create({
             </label>
           )}
           {kind === "pull" && <ImagePicker value={image} onChange={setImage} />}
-          {kind === "image" && <LocalImageEditor onChange={acceptImage.current} initial={editorSeed.current} imageLocked={false} problems={problems} />}
+          {kind === "image" && <LocalImageEditor onChange={acceptImage.current} initial={editorSeed.current} imageLocked={false} problems={problems} onImageDirty={setImageDirty} onImageSubmitting={setImageSubmitting} />}
           {kind === "pull" && <p className="muted">{tr("imagePullHint")}</p>}
         </div>
     </Modal>
@@ -876,23 +1154,36 @@ export function DockerSettings() {
     </div>
   );
 }
-function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:string,id:string,name:string,running:boolean,anyRunning?:boolean)=>ReactNode}) {
-  const state=useStateData();
+function ContainerPage({id,view,controls,inventory,groups,offline}:{id:string;view:string;controls:LifecycleControls;inventory?:State;groups:ProjectGroup[];offline:boolean}) {
   const navigate=useNavigate();
-  const identity=useRef<{project:string;service:string}|null>(null);
-  const container=state.data?.containers.find(c=>c.Id===id);
+  const identity=useRef<{project:Project;service:string;replica?:string}|null>(null);
+  const live=inventory?.containers.find(c=>c.Id===id);
+  const editing=useRef<Container|undefined>(undefined);
+  useEffect(()=>{if(view==="configuration"&&live)editing.current=live},[live,view]);
+  const container=live??(view==="configuration"?editing.current:undefined);
+  const group=groups.find(group=>group.members.some(c=>c.Id===id))??
+    (!live&&container?groups.find(g=>g.project?.name===container.Labels[composeProject]&&
+      (!container.Labels[projectIDLabel]||container.Labels[projectIDLabel]===g.project?.projectId)):undefined);
+  const project=group?.project;
+  const managed=!!project&&!group?.blocked;
   useEffect(()=>{
-    if(container) {identity.current={project:container.Labels["com.docker.compose.project"],service:container.Labels["com.docker.compose.service"]};return}
-    const previous=identity.current;
-    if(previous?.project&&previous.service) {
-      const replacement=state.data?.containers.find(c=>c.Labels["com.docker.compose.project"]===previous.project&&c.Labels["com.docker.compose.service"]===previous.service);
-      if(replacement)navigate(`/containers/containers/${replacement.Id}/${view}`,{replace:true});
+    if(container) {
+      const service=container.Labels[composeService];
+      const replica=container.Labels["com.docker.compose.container-number"];
+      const knownSingleReplica=project?.services?.some(s=>s.name===service&&s.replicas===1);
+      identity.current=managed&&service&&!oneOff(container)&&(replica||knownSingleReplica)?{project,service,replica}:null;
+      return;
     }
-  },[container,state.data,view,navigate]);
-  const name=container?.Names[0]?.replace(/^\//,"") ?? id.slice(0,12);
-  const detail=useQuery({queryKey:["containers","inspect",id],queryFn:()=>api<any>("inspect?id="+encodeURIComponent(id)),refetchInterval:5000});
-  const logs=useQuery({queryKey:["containers","logs",id],queryFn:()=>api<{text:string}>("logs?id="+encodeURIComponent(id)),enabled:view==="logs",refetchInterval:view==="logs"?4000:false});
-  const stats=useQuery({queryKey:["containers","stats",id],queryFn:()=>api<any>("stats?id="+encodeURIComponent(id)),enabled:["details","stats"].includes(view)&&container?.State==="running",refetchInterval:["details","stats"].includes(view)?3000:false});
+    const previous=identity.current;
+    if(!previous||offline)return;
+    const current=groups.find(g=>!g.blocked&&g.project?.name===previous.project.name&&g.project?.projectId===previous.project.projectId);
+    const replacements=current?.members.filter(c=>!oneOff(c)&&c.Labels[composeService]===previous.service&&(!previous.replica||c.Labels["com.docker.compose.container-number"]===previous.replica));
+    if(replacements?.length===1)navigate(`/containers/containers/${replacements[0].Id}/${view}`,{replace:true});
+  },[container,groups,managed,navigate,offline,project,view]);
+  const name=container?containerName(container):id.slice(0,12);
+  const detail=useQuery({queryKey:["containers","inspect",id],queryFn:()=>api<any>("inspect?id="+encodeURIComponent(id)),enabled:!!live&&!offline,refetchInterval:5000});
+  const logs=useQuery({queryKey:["containers","logs",id],queryFn:()=>api<{text:string}>("logs?id="+encodeURIComponent(id)),enabled:view==="logs"&&!!container&&!offline,refetchInterval:view==="logs"?4000:false});
+  const stats=useQuery({queryKey:["containers","stats",id],queryFn:()=>api<any>("stats?id="+encodeURIComponent(id)),enabled:!offline&&["details","stats"].includes(view)&&container?.State==="running",refetchInterval:["details","stats"].includes(view)?3000:false});
   const [samples,setSamples]=useState<number[]>([]);
   const previous=useRef<{cpu:number;system:number}|null>(null);
   useEffect(()=>{
@@ -902,31 +1193,35 @@ function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:
     if(prev&&system>prev.system&&cpu>=prev.cpu){const value=(cpu-prev.cpu)/(system-prev.system)*(data.cpu_stats?.online_cpus||1)*100;setSamples(values=>[...values.slice(-39),value])}
     previous.current={cpu,system};
   },[stats.data]);
-  const project=container?.Labels["com.docker.compose.project"];
-  const managed=!!project&&!!state.data?.projects.some(p=>p.name===project);
-  const single=managed&&state.data?.containers.filter(c=>c.Labels["com.docker.compose.project"]===project).length===1;
-  const tabs=["details","logs","console",...(managed?["configuration"]:[])];
+  const tabs=["details","logs","console",...(container&&managed&&!oneOff(container)&&!group?.orphanIDs.has(container.Id)?["configuration"]:[])];
   const active=tabs.includes(view)?view:"details";
   useEffect(()=>{if(view==="stats")navigate(`/containers/containers/${id}/details`,{replace:true})},[view,id,navigate]);
-  const local=state.data?.images.find(i=>i.Id===container?.Image);
-  const image=local?.RepoTags?.join(", ")||container?.Image.replace(/^sha256:/,"").slice(0,12)||"—";
+  const image=container?containerImage(container,inventory?.images):"—";
   const data=detail.data;
+  const inspectedState=data?.State;
+  const recentHealthCheck=inspectedState?.Health?.Log?.at(-1);
   const memory=stats.data?.memory_stats;
   const used=Math.max(0,(memory?.usage??0)-(memory?.stats?.inactive_file??0));
   const limit=memory?.limit??0;
   const cpu=samples.at(-1);
   const net=Object.values(stats.data?.networks??{}) as {rx_bytes:number;tx_bytes:number}[];
   const io=(stats.data?.blkio_stats?.io_service_bytes_recursive??[]) as {op:string;value:number}[];
+  if(!container)return <div className="container-detail-page"><Link to="/containers/containers" className="container-back">← {tr("containers")}</Link>{!offline&&<Notice>{tr("inventory.containerMissing", { name })}</Notice>}</div>;
   return <div className="containers-module container-detail-page">
-    <div className="page-heading detail"><div><Link to="/containers/containers" className="container-back">← {tr("containers")}</Link><h1 className="container-detail-title">{name}</h1><p className="muted">{image} · {container?tr(container.State):tr("loading")}</p></div>{container&&controls(single?"project":"container",single?project!:id,name,container.State==="running",["running","restarting"].includes(container.State))}</div>
+    <div className="page-heading detail"><div><Link to={group?projectRoute(group):"/containers/containers"} className="container-back">← {group?.name??tr("containers")}</Link><h1 className="container-detail-title">{name}</h1><p className="muted">{image}</p><ContainerState container={container}/></div>{live&&controls(group?.single?group:container)}</div>
     <div className="section-layout">
     <SectionNav label={name} value={active} items={tabs.map(tab=>({id:tab,title:tr(tab),to:`/containers/containers/${id}/${tab}`,icon:{details:mdiInformationOutline,logs:mdiTextBoxOutline,console:mdiConsoleLine,configuration:mdiCogOutline}[tab]}))}/>
     <div className="container-detail-body surface">
-    {active==="details"&&(detail.isPending?<p>{tr("loading")}</p>:detail.error?<Notice error>{detail.error.message}</Notice>:data&&<>
+    {active==="details"&&(detail.isPending?<p>{tr(offline?"unavailable":"loading")}</p>:detail.error?<Notice error>{detail.error.message}</Notice>:data&&<>
       <dl className="container-facts">{[
-        ["status",tr(data.State?.Status??"unknown")],["containerID",id.slice(0,12)],["createdAt",new Date(data.Created).toLocaleString()],["restartCount",String(data.RestartCount??0)],["restartPolicy",data.HostConfig?.RestartPolicy?.Name||"—"]
+        ["status",containerStateLabel(inspectedState?.Status??container.State)],
+        ["inventory.health",healthLabel(inspectedState?.Health?.Status??container.HealthStatus)||tr("inventory.healthUnknown")],
+        ...(typeof inspectedState?.ExitCode==="number"&&["exited","dead","restarting"].includes(inspectedState?.Status)?[["inventory.exitCode",new Intl.NumberFormat(locale()).format(inspectedState.ExitCode)]]:[]),
+        ["containerID",id.slice(0,12)],["createdAt",new Date(data.Created).toLocaleString()],["restartCount",String(data.RestartCount??0)],["restartPolicy",data.HostConfig?.RestartPolicy?.Name||"—"]
       ].map(([key,value])=><div key={key}><dt>{tr(key)}</dt><dd>{value}</dd></div>)}</dl>
+      {inspectedState?.OOMKilled&&!container.OOMKilled&&<Notice error>{tr("inventory.oom")}</Notice>}
       {data.State?.Error&&<Notice error>{data.State.Error}</Notice>}
+      {recentHealthCheck?.Output&&<details className="container-health-output"><summary>{tr("inventory.healthOutput")}</summary><pre className="container-log">{recentHealthCheck.Output}</pre></details>}
     {(container?.State!=="running"?<p className="muted">{tr("statsStopped")}</p>:stats.error?<Notice error>{stats.error.message}</Notice>:!stats.data?<p>{tr("loading")}</p>:<>
       <div className="container-metrics"><section><h2>CPU</h2><strong>{cpu===undefined?"—":cpu.toFixed(1)+"%"}</strong><small>{tr("cpuHint")}</small><svg role="img" aria-label={tr("cpuChart")} viewBox="0 0 400 90"><path d="M0 89H400" stroke="var(--line)"/>{samples.length>1&&<polyline fill="none" stroke="var(--accent)" strokeWidth="2" points={samples.map((v,i)=>`${i*400/(samples.length-1)},${88-v/Math.max(100,...samples)*84}`).join(" ")}/>}</svg></section>
       <section><h2>{tr("memory")}</h2><strong>{memory?.usage===undefined?tr("unavailable"):bytes(used)}</strong>{limit>0?<><small>{tr("memoryLimit")} {bytes(limit)}</small><meter min={0} max={limit} value={used}/></>:<small>{tr("memoryUnavailable")}</small>}</section>
@@ -936,23 +1231,44 @@ function ContainerPage({id,view,controls}:{id:string;view:string;controls:(type:
       <h2>{tr("ports")}</h2><div className="container-connections">{Object.entries(data.NetworkSettings?.Ports??{}).map(([port,bindings])=><div className="container-connection" key={port}><strong>{port}</strong><span>←</span><span>{(bindings as {HostIp:string;HostPort:string}[]|null)?.map(b=>b.HostIp+":"+b.HostPort).join(", ")||tr("unmapped")}</span></div>)}</div>
       <h2>{tr("networks")}</h2><div className="container-connections">{Object.entries(data.NetworkSettings?.Networks??{}).map(([network,info])=><div className="container-connection" key={network}><Icon path={mdiDocker}/><strong>{network}</strong><span>{(info as {IPAddress:string}).IPAddress||"—"}</span></div>)}</div>
       <h2>{tr("volumesTitle")}</h2><div className="container-connections">{(data.Mounts??[]).map((m:any)=><div className="container-connection" key={m.Destination}><Icon path={mdiFolderOutline}/><span>{m.Type==="bind"?m.Source:tr("dockerVolume")}</span><span>→</span><strong>{m.Destination}</strong><small>{tr(m.RW?"readWrite":"readOnly")}</small></div>)}</div>
-      {container?.Ports.filter(p=>p.Type==="tcp"&&String(p.PublicPort)===container.Labels["com.panasms.web-port"]).map(p=><a key={p.PublicPort} className="button" href={`http://${location.hostname}:${p.PublicPort}/`} target="_blank" rel="noopener noreferrer">{tr("open")}</a>)}
+      {!offline&&container.Ports.filter(p=>p.Type==="tcp"&&String(p.PublicPort)===container.Labels["com.panasms.web-port"]).map(p=><a key={p.PublicPort} className="button" href={`http://${location.hostname}:${p.PublicPort}/`} target="_blank" rel="noopener noreferrer">{tr("open")}</a>)}
     </>)}
-    {active==="logs"&&(logs.error?<Notice error>{logs.error.message}</Notice>:<pre className="container-log" tabIndex={0}>{logs.data?.text||tr(logs.isPending?"loading":"empty")}</pre>)}
-    {active==="console"&&<Console key={id} id={id} running={container?.State==="running"}/>}
-    {active==="configuration"&&container&&<ContainerConfiguration key={id} container={container}/>}
+    {active==="logs"&&(logs.error?<Notice error>{logs.error.message}</Notice>:<pre className="container-log" tabIndex={0}>{logs.data?.text||tr(offline?"unavailable":logs.isPending?"loading":"noLogs")}</pre>)}
+    {active==="console"&&(offline?<p>{tr("unavailable")}</p>:<Console key={id} id={id} running={container.State==="running"}/>)}
+    {active==="configuration"&&managed&&<>
+      {offline&&<Notice error>{tr("inventory.unavailable")}</Notice>}
+      {!live&&<Notice>{tr("inventory.containerMissing",{name})}</Notice>}
+      <ContainerConfiguration key={id} container={container} offline={offline}/>
+    </>}
     </div>
     </div>
 
   </div>;
 }
-function ContainerConfiguration({container}:{container:Container}) {
+function ContainerConfiguration({container,offline}:{container:Container;offline:boolean}) {
   const project=container.Labels["com.docker.compose.project"];
   const service=container.Labels["com.docker.compose.service"];
-  const saved=useQuery({queryKey:["containers","project-form",project],queryFn:()=>api<{compose:string;workspace:boolean}>("project?id="+encodeURIComponent(project)),staleTime:Infinity,gcTime:0});
+  type SavedForm={compose:string;source:string;workspace:boolean;pending:boolean;previous:boolean;revision:string};
+  type Review={body:Action;token:string;projectId?:string;containerIds?:string[];services:{name:string;change:string}[]};
+  const formKey=["containers","project-form",project];
+  const load=()=>api<SavedForm>("project?id="+encodeURIComponent(project));
+  const saved=useQuery({queryKey:formKey,queryFn:load,staleTime:Infinity,gcTime:0});
+  const [review,setReview]=useState<Review>();
+  const [attempt,setAttempt]=useState<{id:string;accepted:boolean}>();
+  const retry=useRef("");
+  const job=useQuery({
+    queryKey:["containers","save",attempt?.id],
+    queryFn:async()=>{
+      const record=await api<Job>("jobs?id="+encodeURIComponent(attempt!.id));
+      if(record.id!==attempt!.id||record.target!==project||record.action!=="project.save")throw Error(tr("composeJobGone"));
+      return record;
+    },
+    enabled:!!attempt,networkMode:"always",retry:false,gcTime:0,
+    refetchInterval:query=>errorStatus(query.state.error)===404?false:1500
+  });
   const [draft,setDraft]=useState<Action|null>(null);
   const baseline=useRef<string|null>(null);
-  const acceptDraft=(value:Action|null)=>{if(value&&baseline.current===null)baseline.current=JSON.stringify(value);setDraft(value)};
+  const acceptDraft=(value:Action|null)=>{if(value&&baseline.current===null)baseline.current=JSON.stringify(value);setDraft(value);setReview(undefined);retry.current=""};
   const dirty=baseline.current!==null&&JSON.stringify(draft)!==baseline.current;
   const blocker=useBlocker(dirty);
   useEffect(()=>{
@@ -964,6 +1280,24 @@ function ContainerConfiguration({container}:{container:Container}) {
   const [error,setError]=useState("");
   const jobs=useJobs();
   const q=useQueryClient();
+  const result=job.data;
+  useEffect(()=>{
+    if(!attempt||!result||job.isError||!["succeeded","failed","cancelled","interrupted"].includes(result.status))return;
+    const succeeded=result.status==="succeeded";
+    if(succeeded)baseline.current=JSON.stringify(draft);
+    else setError(result.error||tr("failed"));
+    setBusy(true);
+    setAttempt(undefined);
+    retry.current="";
+    setReview(undefined);
+    void load().then(current=>{
+      if(current.source===review?.body.compose&&!current.workspace)q.setQueryData(formKey,current);
+      else if(succeeded)setError(tr("server.projectChanged"));
+    }).catch(e=>setError(e.message)).finally(()=>setBusy(false));
+    void q.invalidateQueries({queryKey:stateKey});
+    void q.invalidateQueries({queryKey:jobsKey});
+    void q.invalidateQueries({queryKey:["containers","editor",project],refetchType:"none"});
+  },[attempt,result,job.isError]);
   if(saved.isPending)return <p>{tr("loading")}</p>;
   if(saved.error)return <Notice error>{saved.error.message}</Notice>;
   if(saved.data?.workspace)return <Link className="button" to={`/containers/projects/${project}/edit`}>{tr("edit")}</Link>;
@@ -973,7 +1307,7 @@ function ContainerConfiguration({container}:{container:Container}) {
   const config=composeDocument?.services?.[service];
   if(!config)return <Notice error>{tr("configurationUnavailable")}</Notice>;
   const initial:EditorSeed={
-    image:container.Image,
+    image:config.image||container.Image,
     ports:(config.ports??[]).map((p:any)=>({host:p.host_ip||"0.0.0.0",container:Number(p.target),published:Number(p.published),protocol:p.protocol||"tcp"})),
     environment:config.environment??{},
     mounts:(config.volumes??[]).map((m:any)=>({source:m.source??"",target:m.target,readOnly:!!m.read_only})),
@@ -981,8 +1315,8 @@ function ContainerConfiguration({container}:{container:Container}) {
     webPort:Number(config.labels?.["com.panasms.web-port"])||0,
     network:composeDocument.networks?.["panasms-"+service]?.name??composeDocument.networks?.shared?.name??""
   };
-  async function save(){
-    if(!draft)return;
+  async function check(){
+    if(!draft||busy)return;
     setBusy(true);setError("");
     try {
       const next=JSON.parse(saved.data!.compose),s=next.services[service];
@@ -992,26 +1326,194 @@ function ContainerConfiguration({container}:{container:Container}) {
       if(draft.memoryMiB!==initial.memoryMiB){if(draft.memoryMiB)s.mem_limit=Number(draft.memoryMiB)*1048576;else delete s.mem_limit}
       const edited=draft.mounts as MountDraft[];
       s.volumes=edited.map(m=>({...config.volumes?.find((v:any)=>v.target===m.target),type:m.source.startsWith("/")?"bind":"volume",source:m.source,target:m.target,read_only:m.readOnly}));
+      next.volumes??={};
+      for(const m of edited)if(!m.source.startsWith("/"))next.volumes[m.source]??={name:m.source};
       s.labels={...s.labels};delete s.labels["com.panasms.web-port"];if(draft.webPort)s.labels["com.panasms.web-port"]=String(draft.webPort);
       if(draft.network!==initial.network) {
-        if(!Array.isArray(s.networks)&&s.networks) {delete s.networks.shared;delete s.networks["panasms-"+service];}
+        if(Array.isArray(s.networks))s.networks=Object.fromEntries(s.networks.map((key:string)=>[key,{}]));
+        if(s.networks) {delete s.networks.shared;delete s.networks["panasms-"+service];delete s.networks.default;}
+        if(next.networks){delete next.networks.shared;delete next.networks["panasms-"+service];}
         if(draft.network) {const key="panasms-"+service;s.networks={...s.networks,[key]:{}};next.networks={...next.networks,[key]:{external:true,name:draft.network}}}
         if(!s.networks||!Object.keys(s.networks).length){s.networks={default:{}};next.networks={...next.networks,default:{}}}
       }
-      await api("action",{action:"project.save",target:project,displayName:project,compose:JSON.stringify(next).replace(/\$/g,"$$$$"),id:operationID()});
-      baseline.current=JSON.stringify(draft);toast(tr("accepted"));void q.invalidateQueries({queryKey:jobsKey});
-      void q.invalidateQueries({queryKey:["containers","project-form",project],refetchType:"none"});
-    }catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
+      const body={action:"project.save",target:project,displayName:project,compose:JSON.stringify(next).replaceAll("$",()=>"$$"),revision:saved.data!.revision};
+      const plan=await api<Omit<Review,"body">>("project/check",body);
+      setReview({...plan,body});
+    }catch(e){setError((e as Error).message)}finally{setBusy(false)}
   }
+  async function save(){
+    if(!review||busy||attempt)return;
+    const id=retry.current||operationID();
+    retry.current=id;
+    setBusy(true);setError("");
+    try{
+      const answer=await api<Job>("action",{...review.body,plan:review.token,id});
+      setAttempt({id,accepted:answer.id===id});
+      void q.invalidateQueries({queryKey:jobsKey});
+    }catch(e){
+      const status=errorStatus(e);
+      if(typeof status==="number"&&status>=400&&status<500&&status!==408){
+        setError((e as Error).message);
+        retry.current="";setReview(undefined);
+      }else setAttempt({id,accepted:false});
+    }finally{setBusy(false)}
+  }
+  const gone=job.isError&&errorStatus(job.error)===404;
   return <div className="containers-form container-config-form">
     <p className="muted">{tr("configureHint")}</p>
-    <LocalImageEditor initial={initial} onChange={acceptDraft}/>
+    {saved.data.pending&&<Notice error>{tr("pendingLaunch")}</Notice>}
+    {saved.data.previous&&<Link to={`/containers/projects/${project}/edit`}>{tr("reviewPrevious")}</Link>}
+    <fieldset className="container-form-fields" disabled={busy||!!attempt}>
+      <LocalImageEditor initial={initial} onChange={acceptDraft}/>
+    </fieldset>
+    {review&&<section className="compose-plan">
+      <h3>{tr("composePlan")}</h3>
+      {review.services.map(item=><p key={item.name}>{item.name} · {tr("plan."+item.change)}</p>)}
+      <BackupImpact plan={review}/>
+    </section>}
     {error&&<Notice error>{error}</Notice>}
+    {attempt&&<p role="status">{tr(gone?"composeJobGone":job.isError?"composeUnknown":result?.status==="running"?"composeRunning":"composeChecking")}</p>}
+    {attempt&&gone&&<Button onClick={()=>{
+      if(attempt.accepted)void job.refetch();
+      else setAttempt(undefined);
+    }}>{tr(attempt.accepted?"checkSave":"retry")}</Button>}
     {blocker.state==="blocked"&&<Modal compact title={tr("discardTitle")} close={()=>blocker.reset()} footer={<><Button onClick={()=>blocker.reset()}>{tr("cancel")}</Button><Button onClick={()=>blocker.proceed()}>{tr("discard")}</Button></>}><p>{tr("discardHint")}</p></Modal>}
-    <Button className="primary" disabled={!draft||busy||jobs.data?.some(j=>j.status==="running"||j.status==="queued")} onClick={()=>void save()}>{tr(busy?"submitting":"apply")}</Button>
+    {!attempt&&<Button className="primary" disabled={offline||!draft||busy||jobs.data?.some(j=>j.status==="running"||j.status==="queued")} onClick={()=>void (review?save():check())}>{tr(busy?"submitting":review?"apply":"composeCheck")}</Button>}
   </div>;
 }
 
+const composeProject = "com.docker.compose.project";
+const composeService = "com.docker.compose.service";
+const projectIDLabel = "com.panasms.project-id";
+const oneOff = (c: Container) => c.Labels["com.docker.compose.oneoff"]?.toLowerCase() === "true";
+const restored = (c: Container) => c.Labels["com.panasms.restored"]?.toLowerCase() === "true" ||
+  (!c.Labels[projectIDLabel] && /^\/?restored-.+-[a-f0-9]{8}$/i.test(c.Names[0]??""));
+const containerName = (c: Container) => c.Names[0]?.replace(/^\//, "") || c.Id.slice(0, 12);
+function containerImage(c: Container, images?: State["images"]) {
+  const image = images?.find(item => item.Id === c.Image || item.Id.replace(/^sha256:/, "") === c.Image);
+  return image?.RepoTags?.filter(tag => tag !== "<none>:<none>").join(", ") ||
+    (c.Image.startsWith("sha256:") ? c.Image.slice(7, 19) : c.Image);
+}
+type ProjectGroup = {
+  name: string;
+  project?: Project;
+  members: Container[];
+  missing: { name: string; replicas: number }[];
+  orphanIDs: Set<string>;
+  extra: boolean;
+  blocked: boolean;
+  single: boolean;
+  running: number;
+  total: number;
+};
+type LifecycleControls = (target: Container | ProjectGroup) => ReactNode;
+
+function projectInventory(state?: State) {
+  const projects = new Map((state?.projects ?? []).map(project => [project.name, project]));
+  const membersByName = new Map<string, Container[]>();
+  const standalone: Container[] = [];
+  for (const container of state?.containers ?? []) {
+    const name = container.Labels[composeProject];
+    if (!name || restored(container)) {
+      standalone.push(container);
+      continue;
+    }
+    const members = membersByName.get(name);
+    if (members) members.push(container);
+    else membersByName.set(name, [container]);
+  }
+  const groups: ProjectGroup[] = [];
+  for (const name of [...new Set([...projects.keys(), ...membersByName.keys()])].sort()) {
+    const project = projects.get(name);
+    const observed = membersByName.get(name) ?? [];
+    if (!project) {
+      groups.push(projectGroup(name, observed));
+      continue;
+    }
+    const incompatible = observed.some(c => c.Labels[projectIDLabel] && c.Labels[projectIDLabel] !== project.projectId);
+    const members = incompatible ? observed.filter(c => c.Labels[projectIDLabel] && c.Labels[projectIDLabel] === project.projectId) : observed;
+    groups.push(projectGroup(name, members, project, incompatible));
+    if (incompatible) groups.push(projectGroup(name, observed.filter(c => !members.includes(c))));
+  }
+  return { groups, standalone };
+}
+function projectGroup(name: string, members: Container[], project?: Project, incompatible = false): ProjectGroup {
+  const services = project?.services;
+  const regular = members.filter(c => !oneOff(c));
+  const orphanIDs = new Set(regular
+    .filter(c => services && !services.some(service => service.name === c.Labels[composeService]))
+    .map(c => c.Id));
+  const missing: ProjectGroup["missing"] = [];
+  let running = 0;
+  let total = 0;
+  let extra = false;
+  if (services) {
+    for (const service of services) {
+      const observed = regular.filter(c => c.Labels[composeService] === service.name);
+      const absent = service.replicas - observed.length;
+      if (absent > 0) missing.push({ name: service.name, replicas: absent });
+      if (absent < 0) extra = true;
+      running += Math.min(service.replicas, observed.filter(c => c.State === "running").length);
+      total += service.replicas;
+    }
+  } else {
+    running = regular.filter(c => c.State === "running").length;
+    total = regular.length;
+  }
+  const blocked = incompatible || !!project?.problem;
+  const single = !!services && services.length === 1 && total === 1 && members.length === 1 &&
+    !missing.length && !orphanIDs.size && !blocked;
+  return { name, project, members, missing, orphanIDs, extra, blocked, single, running, total };
+}
+function projectRoute(group: ProjectGroup) {
+  const path = "/containers/projects/" + encodeURIComponent(group.name);
+  return group.project ? path : path + "?external=1";
+}
+
+function containerStateLabel(state: string) {
+  return ["running", "exited", "created", "paused", "restarting"].includes(state) ? tr(state) :
+    tr(["dead", "removing"].includes(state) ? "inventory." + state : "inventory.stateUnknown");
+}
+function healthLabel(health?: string) {
+  return health && ["healthy", "unhealthy", "starting"].includes(health) ? tr("inventory." + health) : "";
+}
+function ContainerState({container}: {container: Container}) {
+  const { State: state, HealthStatus: health, ExitCode: exitCode, OOMKilled: oom } = container;
+  const stateIcon = state === "running" ? mdiPlay :
+    state === "paused" ? mdiPause :
+    state === "restarting" ? mdiRestart :
+    state === "dead" ? mdiAlertCircleOutline : mdiStop;
+  return <div className="container-inventory-state">
+    <span className="container-row-state"><Icon path={stateIcon} size={18}/>{containerStateLabel(state)}</span>
+    {healthLabel(health) && <span className={"container-row-state health-" + health}><Icon path={health === "healthy" ? mdiCheckCircleOutline : health === "starting" ? mdiInformationOutline : mdiAlertCircleOutline} size={18}/>{healthLabel(health)}</span>}
+    {oom && <span className="container-row-state health-unhealthy"><Icon path={mdiAlertCircleOutline} size={18}/>{tr("inventory.oom")}</span>}
+    {exitCode !== undefined && ["exited", "dead", "restarting"].includes(state) && <span className="muted">{tr("inventory.exit", { code: new Intl.NumberFormat(locale()).format(exitCode) })}</span>}
+  </div>;
+}
+function lifecycleState(target: Container | ProjectGroup) {
+  if ("Id" in target) {
+    const state = target.State;
+    return {
+      start: state === "created" || state === "exited",
+      stop: state === "running" || state === "restarting",
+      restart: state === "running",
+      remove: ["created", "exited", "dead"].includes(state),
+    };
+  }
+  const members = target.members.filter(c => !oneOff(c) && !target.orphanIDs.has(c.Id));
+  const running = members.some(c => c.State === "running");
+  const restarting = members.some(c => c.State === "restarting");
+  const waiting = members.some(c => ["paused", "removing"].includes(c.State));
+  const dead = members.some(c => c.State === "dead");
+  const needsStart = target.project?.pending || target.missing.length > 0 || (!target.project?.services && !members.length) ||
+    members.some(c => ["created", "exited"].includes(c.State));
+  return {
+    start: !waiting && !restarting && !dead && needsStart,
+    stop: !waiting && (running || restarting),
+    restart: !waiting && !restarting && !dead && running && !target.project?.pending,
+    remove: !target.members.some(c => ["paused", "removing", "restarting"].includes(c.State)),
+  };
+}
 function Page() {
   const state = useStateData();
   const jobs = useJobs();
@@ -1023,7 +1525,7 @@ function Page() {
   useEffect(() => {
     if (!requestedTab || requestedTab === "apps") navigate("/containers/containers", { replace: true });
   }, [requestedTab, navigate]);
-  const [create, setCreate] = useState<{ kind: string; name?: string; seed?: Action } | null>(
+  const [create, setCreate] = useState<{ kind: string; name?: string; seed?: Action; retryId?: string } | null>(
     null,
   );
   // The last "create from image" request accepted in this view. If its job fails later
@@ -1042,10 +1544,25 @@ function Page() {
     mode: string;
   } | null>(null);
   const [error, setError] = useState("");
-  const working = jobs.data?.some((j) => j.status === "running");
+  const submitting = useRef(false);
+  const [requestPending, setRequestPending] = useState(false);
+  const working = requestPending || jobs.data?.some((j) => j.status === "running" || j.status === "queued");
   const st = state.data?.engine;
-  const ready = !!st?.compatible && !state.data?.migration && !working;
+  const online = !!st?.reachable && !state.error;
+  const ready = online && !!st?.compatible && !state.data?.migration && !working;
+  const [snapshot, setSnapshot] = useState<{ data: State; updatedAt: number }>();
+  const current = state.data;
+  const currentTimestamp = state.dataUpdatedAt;
+  useEffect(() => {
+    if (online && current) setSnapshot({ data: current, updatedAt: currentTimestamp });
+  }, [online, current, currentTimestamp]);
+  const inventoryObserved = online || !!snapshot || !!st?.reachable;
+  const inventory = online ? current : snapshot?.data ?? current;
+  const { groups, standalone } = useMemo(() => projectInventory(inventory), [inventory]);
+  const detailID = loc.pathname.split("/")[3];
+  const containerDetail = tab === "containers" && !!detailID;
   async function run(a: Action, name: string) {
+    if (submitting.current || (a.action !== "engine.start" && !ready)) return;
     if (
       a.action.endsWith(".remove") ||
       a.action.endsWith(".stop") ||
@@ -1054,83 +1571,118 @@ function Page() {
       setConfirm({ a, name });
       return;
     }
+    submitting.current = true;
+    setRequestPending(true);
     setError("");
     try {
       const id=operationID();
       await api("action", { ...a, displayName: name, id });
-      if(a.action==="project.start" && state.data?.projects.some(p=>p.name===a.target&&p.editor==="compose")){
-        navigate("/containers/projects/"+a.target+"/edit?job="+encodeURIComponent(id))
+      if(a.action==="project.start" && inventory?.projects.some(p=>p.name===a.target&&p.editor==="compose")){
+        navigate("/containers/projects/"+encodeURIComponent(a.target!)+"/edit?job="+encodeURIComponent(id))
       }
-      void q.invalidateQueries({ queryKey: jobsKey });
+      await q.invalidateQueries({ queryKey: jobsKey });
       toast(tr("accepted"));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      submitting.current = false;
+      setRequestPending(false);
     }
   }
-  const controls = (
-    type: string,
-    id: string,
-    name: string,
-    running: boolean,
-    anyRunning = running,
-  ) => (
-    <div className="containers-actions">
-      {[
+  const controls: LifecycleControls = (target) => {
+    const isContainer = "Id" in target;
+    const type = isContainer ? "container" : "project";
+    const id = isContainer ? target.Id : target.name;
+    const name = isContainer ? containerName(target) : target.name;
+    const available = lifecycleState(target);
+    const startLabel = !isContainer && (target.project?.pending ? "project.retry" : inventoryObserved && target.missing.length ? "project.repair" : "");
+    const blockedState = isContainer ? ["paused", "removing"].includes(target.State) :
+      target.members.some(c => ["paused", "removing", "dead"].includes(c.State));
+    return <div className="container-lifecycle">
+      <div className="containers-actions">
+        {([
         ["start", mdiPlay],
         ["stop", mdiStop],
         ["restart", mdiRestart],
         ["remove", mdiDeleteOutline],
-      ].map(([a, icon]) => (
-        <ActionIcon
-          key={a}
-          icon={icon}
-          label={`${tr(a)} · ${name}`}
-          disabled={
-            !ready ||
-            (a === "start" && running) ||
-            (a === "stop" && !anyRunning) ||
-            (a === "restart" && !anyRunning) ||
-            (type === "container" && a === "remove" && running)
+        ] as const).map(([a, icon]) => {
+          const action = `${type}.${a}`;
+          const request: Action = { action, target: id };
+          if (!isContainer && target.project?.revision) request.revision = target.project.revision;
+          const disabled = !ready || !available[a] || (!isContainer && target.blocked);
+          if (a === "start" && startLabel) {
+            return <Button key={a} className="container-project-repair" disabled={disabled} onClick={() => void run(request, name)}>
+              <Icon path={icon}/>{tr(startLabel, { name })}
+            </Button>;
           }
-          onClick={() => void run({ action: `${type}.${a}`, target: id }, name)}
-        />
-      ))}
-    </div>
-  );
-  const allProjects = new Set([
-    ...(state.data?.projects.map((p) => p.name) ?? []),
-    ...(state.data?.containers
-      .map((c) => c.Labels["com.docker.compose.project"])
-      .filter(Boolean) ?? []),
-  ]);
-  const containerRow = (c: NonNullable<typeof state.data>["containers"][number]) => {
-    const name = c.Names[0]?.replace(/^\//, "") || c.Id.slice(0, 12);
-    const project = c.Labels["com.docker.compose.project"];
-    const single = project && state.data?.containers.filter((item) => item.Labels["com.docker.compose.project"] === project).length === 1;
-    const managedSingle = single && state.data?.projects.some((item) => item.name === project);
-    const localImage = state.data?.images.find(image => image.Id === c.Image || image.Id.replace(/^sha256:/, "") === c.Image);
-    const imageLabel = localImage?.RepoTags?.filter(tag => tag !== "<none>:<none>").join(", ") ||
-      (c.Image.startsWith("sha256:") ? c.Image.slice(7, 19) : c.Image);
+          return <ActionIcon key={a} icon={icon} shortLabel={tr(a)} label={isContainer ? `${tr(a)} · ${name}` : tr(action, { name })}
+            disabled={disabled} onClick={() => void run(request, name)}/>;
+        })}
+      </div>
+      {blockedState && <span className="muted">{tr("inventory.lifecycleBlocked")}</span>}
+    </div>;
+  };
+  const containerRow = (c: Container, group?: ProjectGroup, compact = false) => {
+    const name = containerName(c);
+    const service = c.Labels[composeService];
     return <tr key={c.Id}>
-      <th scope="row"><Link className="container-row-name" to={`/containers/containers/${c.Id}/details`} title={c.Id.slice(0, 12)}><Icon path={mdiDocker} size={20} />{name}</Link></th>
-      <td aria-label={tr("image")} title={c.Image}>{imageLabel}</td>
-      <td aria-label={tr("status")}><span className={"container-row-state containers-status " + c.State} title={c.Status}>
-        <Icon path={c.State === "running" ? mdiCheckCircleOutline : mdiStop} size={18} />{tr(c.State)}
-      </span></td>
-      <td className="container-row-actions">
-                    <div className="containers-actions">
-                    {controls(managedSingle ? "project" : "container", managedSingle ? project : c.Id, name, c.State === "running")}
-                    </div>
-
-      </td>
+      <th scope="row">
+        {compact && group && <Link className="container-row-name" to={projectRoute(group)}><Icon path={mdiCodeBraces} size={20}/>{tr("project.named", { name: group.name })}</Link>}
+        <Link className="container-row-name" to={`/containers/containers/${c.Id}/details`} title={c.Id.slice(0, 12)}><Icon path={mdiDocker} size={20}/>{name}</Link>
+        <div className="container-row-context muted">
+          {group && service && <span>{tr("inventory.service", { name: service })}</span>}
+          {group?.orphanIDs.has(c.Id) && <span className="container-inventory-warning">{tr("inventory.orphan")}</span>}
+          {group && oneOff(c) && <span>{tr("inventory.oneOff")}</span>}
+          {restored(c) && <span>{tr("inventory.restored")}</span>}
+        </div>
+      </th>
+      <td aria-label={tr("image")} title={c.Image}>{containerImage(c, inventory?.images)}</td>
+      <td aria-label={tr("status")}><ContainerState container={c}/>{compact && group?.project?.pending && <p className="container-inventory-warning">{tr("pendingLaunch")}</p>}</td>
+      <td className="container-row-actions">{compact && group ? controls(group) : !group?.single && controls(c)}</td>
     </tr>;
   };
-  const detailID = loc.pathname.split("/")[3];
-
-  const standalone = state.data?.containers.filter((c) => !c.Labels["com.docker.compose.project"]) ?? [];
+  const projectCard = (group: ProjectGroup, showMembers: boolean) => {
+    const { name, project, members, missing, blocked } = group;
+    const route = projectRoute(group);
+    const format = new Intl.NumberFormat(locale());
+    return <section className="container-project-group" key={route} aria-label={project ? tr("project.named", { name }) : tr("project.externalNamed", { name })}>
+      <header className="container-project-bar">
+        <div className="container-project-title">
+          <Icon path={mdiCodeBraces} size={20}/>
+          {detailID ? <h2>{name}</h2> : <Link to={route}>{name}</Link>}
+          <span className="muted">{tr(project ? "owned" : "external")}</span>
+          {inventoryObserved && <span className="muted">{tr("composeCount", { running: format.format(group.running), count: format.format(group.total) })}</span>}
+        </div>
+        <div className="containers-actions">
+          {online && members.filter(c => c.State === "running").flatMap(c => c.Ports.filter(p => p.Type === "tcp" && p.PublicPort && String(p.PublicPort) === c.Labels["com.panasms.web-port"]).slice(0, 1).map(p => <a key={c.Id} className="button icon-only" data-action-label={tr("open")} data-tooltip={tr("open") + " · " + containerName(c)} aria-label={tr("open") + " · " + containerName(c)} href={`http://${location.hostname}:${p.PublicPort}/`} rel="noopener noreferrer" target="_blank"><Icon path={mdiOpenInNew}/></a>))}
+          {project && <ActionIcon icon={mdiCodeBraces} label={`${tr("edit")} · ${name}`} shortLabel={tr("edit")} disabled={!online} onClick={() => navigate(route + "/edit")}/>}
+          {project && controls(group)}
+        </div>
+      </header>
+      {blocked && <p className="container-inventory-warning">{tr("project.blocked")}</p>}
+      {project?.pending && <p className="container-inventory-warning">{tr("pendingLaunch")}</p>}
+      {inventoryObserved && project && missing.length > 0 && <p className="container-inventory-warning">{tr(members.some(c => !oneOff(c) && !group.orphanIDs.has(c.Id)) ? "project.partial" : "project.missing")}</p>}
+      {group.extra && <p className="container-inventory-warning">{tr("project.extra")}</p>}
+      {inventoryObserved && !showMembers && missing.length > 0 && <ul className="container-project-missing">{missing.map(service =>
+        <li key={service.name}>{tr("project.missingService", { name: service.name, count: format.format(service.replicas) })}</li>
+      )}</ul>}
+      {inventoryObserved && showMembers && (members.length > 0 || missing.length > 0) &&
+        <div className="container-project-members containers-table-wrap"><table aria-label={name}><tbody>
+          {members.map(c => containerRow(c, group))}
+          {missing.map(service => <tr key={service.name}><th scope="row">{service.name}</th><td colSpan={3} className="container-inventory-warning">
+            {tr("project.missingReplicas", { count: format.format(service.replicas) })}
+          </td></tr>)}
+        </tbody></table></div>}
+      {inventoryObserved && showMembers && !members.length && !missing.length && <p>{tr("project.noMembers")}</p>}
+      {!project && showMembers && <p className="muted">{tr("externalHint")}</p>}
+    </section>;
+  };
+  const selectedProject = detailID && (new URLSearchParams(loc.search).has("external")
+    ? groups.find(group => group.name === detailID && !group.project)
+    : groups.find(group => group.name === detailID && group.project) ?? groups.find(group => group.name === detailID));
   return (
     <div className="containers-module">
-      <div className="page-heading">
+      {!containerDetail && <div className="page-heading">
         <div>
           <h1>{tr("title")}</h1>
           <p className="muted">{tr("preview")}</p>
@@ -1176,25 +1728,31 @@ function Page() {
             />
           )}
         </div>
-      </div>
+      </div>}
       {error && <Notice error>{error}</Notice>}
       {accepted && acceptedJob?.status === "failed" && (
         <Notice error>
           <span className="containers-create-failed">
             <span><strong>{tr("createFailed", { name: accepted.name })}</strong> {acceptedJob.error}</span>
             <span className="containers-actions">
-              <Button disabled={!ready} onClick={() => { setCreate({ kind: "image", seed: { ...accepted.action, target: accepted.name } }); setAccepted(null); }}>{tr("reopenForm")}</Button>
+              <Button disabled={!ready} onClick={() => { setCreate({ kind: "image", seed: { ...accepted.action, target: accepted.name }, retryId: accepted.id }); setAccepted(null); }}>{tr("reopenForm")}</Button>
               <Button onClick={() => setAccepted(null)}>{tr("dismiss")}</Button>
             </span>
           </span>
         </Notice>
       )}
-      {state.error && (
-        <Notice error>
-          {state.data ? tr("lastKnown") + " " : ""}
-          {state.error.message}
-        </Notice>
-      )}
+      {!online && !state.isPending && <Notice error>
+        <div className="container-inventory-notice">
+          <div>
+            <p>{inventoryObserved ? tr("lastKnown") : tr("inventory.unavailable")}</p>
+            {inventoryObserved && (snapshot?.updatedAt || currentTimestamp) > 0 && <p>{tr("inventory.lastUpdated", {
+              time: new Intl.DateTimeFormat(locale(), { dateStyle: "short", timeStyle: "medium" }).format(snapshot?.updatedAt || currentTimestamp),
+            })}</p>}
+            {state.error && <p>{state.error.message}</p>}
+          </div>
+          <Button onClick={() => void state.refetch()} disabled={state.isFetching}>{tr("retry")}</Button>
+        </div>
+      </Notice>}
       {st && !st.compatible && (
         <div className="containers-engine">
           <Icon path={mdiAlertCircleOutline} />
@@ -1220,8 +1778,9 @@ function Page() {
           <Link to="/settings/containers/general">{tr("recoverHint")}</Link>
         </Notice>
       )}
-      <Tabs.Root value={tab} onValueChange={(value) => navigate("/containers/" + value)} activationMode="manual" orientation="vertical" className="section-layout settings-page">
-        <SectionNav
+      {online && working && <Notice>{tr("inventory.working")}</Notice>}
+      <Tabs.Root value={tab} onValueChange={(value) => navigate("/containers/" + value)} activationMode="manual" orientation="vertical" className={containerDetail ? "container-inventory-detail" : "section-layout settings-page"}>
+        {!containerDetail && <SectionNav
           label={tr("title")}
           value={tab}
           onChange={(value) => navigate("/containers/" + value)}
@@ -1233,45 +1792,30 @@ function Page() {
             { id: "volumes", title: tr("volumes"), icon: mdiDatabaseOutline },
             { id: "tasks", title: tr("tasks"), icon: mdiFormatListChecks },
           ]}
-        />
+        />}
         <Tabs.Content key={tab} value={tab} className="settings-content">
           {state.isPending ? (
             <p role="status">{tr("loading")}</p>
           ) : tab === "containers" && detailID ? (
-            <ContainerPage key={detailID} id={detailID} view={loc.pathname.split("/")[4] || "details"} controls={controls}/>
+            <ContainerPage key={detailID} id={detailID} view={loc.pathname.split("/")[4] || "details"} controls={controls} inventory={inventory} groups={groups} offline={!online}/>
           ) : tab==="projects" ? (
             loc.pathname.endsWith("/edit") || loc.pathname.endsWith("/create/new") ?
-            <ComposeEditor key={loc.pathname} name={loc.pathname.endsWith("/edit")?detailID:undefined} ready={ready}/> :
-            <div className="container-collection"><h2>{detailID||tr("projects")}</h2>{detailID&&<Link to="/containers/projects">← {tr("projects")}</Link>}
-            {[...allProjects].filter(n=>!detailID||n===detailID).sort().map(n=>{
-              const members=state.data!.containers.filter(c=>c.Labels["com.docker.compose.project"]===n);
-              const owned=state.data!.projects.some(p=>p.name===n), running=members.filter(c=>c.State==="running").length;
-              return <section className="container-project-group" key={n}><header className="container-project-bar">
-              <div className="container-project-title"><Icon path={mdiCodeBraces}/><Link to={"/containers/projects/"+n}>{n}</Link> <span>{tr("composeCount",{running:String(running),count:String(members.length)})}</span>{!owned&&<span>{tr("external")}</span>}</div>
-              {members.flatMap(c=>c.Ports.filter(p=>p.Type==="tcp"&&p.PublicPort&&String(p.PublicPort)===c.Labels["com.panasms.web-port"]).slice(0,1).map(p=><a key={c.Id} className="button icon-only" title={tr("open")+" · "+c.Labels["com.docker.compose.service"]} href={`http://${location.hostname}:${p.PublicPort}/`} rel="noopener noreferrer" target="_blank"><Icon path={mdiOpenInNew}/></a>))}{owned&&<div className="containers-actions"><ActionIcon icon={mdiCodeBraces} label={tr("edit")+" · "+n} disabled={!ready} onClick={()=>navigate("/containers/projects/"+n+"/edit")}/>{controls("project",n,n,!!members.length&&running===members.length,running>0)}</div>}</header>
-              {detailID&&<div className="containers-table-wrap"><table aria-label={tr("containers")}><tbody>{members.map(c=><tr key={c.Id}><th><Link to={"/containers/containers/"+c.Id+"/details"}>{c.Labels["com.docker.compose.service"]}</Link></th><td>{c.Image}</td><td>{tr(c.State)}</td><td><Link to={"/containers/containers/"+c.Id+"/logs"}>{tr("logs")}</Link></td></tr>)}</tbody></table></div>}</section>
-            })}{(!allProjects.size||detailID&&!allProjects.has(detailID))&&<p>{tr("empty")}</p>}</div>
+            <ComposeEditor key={loc.pathname} name={loc.pathname.endsWith("/edit")?detailID:undefined} ready={ready && !(selectedProject && selectedProject.blocked)}/> :
+            <div className="container-collection container-inventory">
+              {detailID ? <>
+                <Link to="/containers/projects">← {tr("projects")}</Link>
+                {selectedProject ? projectCard(selectedProject, true) : online && <Notice>{tr("project.notFound", { name: detailID })}</Notice>}
+              </> : groups.length ? groups.map(group => projectCard(group, false)) : online && <p>{tr("empty")}</p>}
+            </div>
           ) : tab === "tasks" ? (
             <Tasks />
           ) : tab === "containers" ? (
-            <div className="container-collection">
-              {[...allProjects].sort().map((name) => {
-                const members = state.data?.containers.filter((c) => c.Labels["com.docker.compose.project"] === name) ?? [];
-                const owned = state.data?.projects.some((p) => p.name === name);
-                if (members.length === 1) return <div className="containers-table-wrap" key={name}><table aria-label={name}><tbody>{members.map(containerRow)}</tbody></table></div>;
-                return <section className="container-project-group" key={name} aria-label={name}>
-                  <header className="container-project-bar">
-                    <div className="container-project-title"><Icon path={mdiCodeBraces} size={20} /><Link to={"/containers/projects/"+name}>{name}</Link><span className="muted">{tr(owned ? "owned" : "external")}</span></div>
-                    {owned && <div className="containers-actions">
-                      <ActionIcon icon={mdiCodeBraces} label={`${tr("edit")} · ${name}`} disabled={!ready} onClick={() => navigate("/containers/projects/"+name+"/edit")} />
-                      {controls("project", name, name, members.length > 0 && members.every((c) => c.State === "running"), members.some((c) => c.State === "running"))}
-                    </div>}
-                  </header>
-                  <div className="container-project-members containers-table-wrap"><table aria-label={name}><tbody>{members.map(containerRow)}{!members.length && <tr><td>{tr("empty")}</td></tr>}</tbody></table></div>
-                </section>;
-              })}
-              {standalone.length > 0 && <div className="containers-table-wrap"><table aria-label={tr("containers")}><tbody>{standalone.map(containerRow)}</tbody></table></div>}
-              {!allProjects.size && !standalone.length && <p>{tr("empty")}</p>}
+            <div className="container-collection container-inventory">
+              {groups.map(group => group.single
+                ? <div className="containers-table-wrap" key={projectRoute(group)}><table aria-label={group.name}><tbody>{containerRow(group.members[0], group, true)}</tbody></table></div>
+                : projectCard(group, true))}
+              {standalone.length > 0 && <div className="containers-table-wrap"><table aria-label={tr("containers")}><tbody>{standalone.map(c => containerRow(c))}</tbody></table></div>}
+              {online && !groups.length && !standalone.length && <p>{tr("empty")}</p>}
             </div>
           ) : (
             <div className="containers-table-wrap">
@@ -1286,20 +1830,20 @@ function Page() {
                 </thead>
                 <tbody>
                   {(tab === "images"
-                    ? state.data?.images.map((i) => ({
+                    ? inventory?.images.map((i) => ({
                         id: i.Id,
                         name: i.RepoTags?.join(", ") || i.Id.slice(0, 19),
                         detail: bytes(i.Size),
                         platformCheck: i.platformCheck,
                       }))
                     : tab === "networks"
-                      ? state.data?.networks.map((i) => ({
+                      ? inventory?.networks.map((i) => ({
                           id: i.Id,
                           name: i.Name,
                           detail: i.Driver,
                           platformCheck: undefined as PlatformCheck | undefined,
                         }))
-                      : state.data?.volumes.map((i) => ({
+                      : inventory?.volumes.map((i) => ({
                           id: i.Name,
                           name: i.Name,
                           detail: i.Driver,
@@ -1340,7 +1884,7 @@ function Page() {
       </Tabs.Root>
       {create && <Create {...create} onAccepted={setAccepted} onClose={() => setCreate(null)} />}{" "}
       {confirm && (
-        <Confirmation {...confirm} onClose={() => setConfirm(null)} />
+        <Confirmation {...confirm} disabled={!ready} onClose={() => setConfirm(null)} />
       )}{" "}
       {inspect && <Inspector {...inspect} onClose={() => setInspect(null)} />}
     </div>

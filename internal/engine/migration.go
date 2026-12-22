@@ -53,6 +53,9 @@ func within(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 func (e *Engine) move(ctx context.Context, a Action) error {
+	if err := e.checkEngineLaunch(ctx); err != nil {
+		return err
+	}
 	if m, err := e.migration(); err != nil {
 		return err
 	} else if m != nil {
@@ -187,6 +190,9 @@ func (e *Engine) recoverMove(ctx context.Context) error {
 	if _, err = command(ctx, "", "systemctl", "daemon-reload"); err != nil {
 		return err
 	}
+	if err = e.checkEngineLaunch(ctx); err != nil {
+		return err
+	}
 	if _, err = command(ctx, "", "systemctl", "start", "docker"); err != nil {
 		return err
 	}
@@ -203,6 +209,9 @@ func (e *Engine) recoverMove(ctx context.Context) error {
 			return err
 		}
 		if !c.State.Running {
+			if err = e.checkContainerLaunch(ctx, id); err != nil {
+				return err
+			}
 			if err = e.docker.Call(ctx, "POST", "/containers/"+id+"/start", nil, nil); err != nil {
 				return err
 			}

@@ -36,7 +36,21 @@ type Job struct {
 	Updated     time.Time `json:"updated"`
 	Digest      string    `json:"-"`
 }
+type jobRecord struct {
+	Job
+	RequestDigest string `json:"requestDigest,omitempty"`
+}
+
+func (e *Engine) persistJobs(jobs []Job) error {
+	records := make([]jobRecord, len(jobs))
+	for i, j := range jobs {
+		records[i] = jobRecord{j, j.Digest}
+	}
+	return atomic(filepath.Join(e.root, "jobs.json"), records)
+}
+
 type Engine struct {
+	identify    func(context.Context, string) (storageIdentity, error)
 	registry    *registryVault
 	root        string
 	docker      *Docker
@@ -56,8 +70,13 @@ func Open(root string) (*Engine, error) {
 		return nil, err
 	}
 	if len(raw) > 0 {
-		if err = json.Unmarshal(raw, &e.jobs); err != nil {
+		var records []jobRecord
+		if err = json.Unmarshal(raw, &records); err != nil {
 			return nil, err
+		}
+		for _, r := range records {
+			r.Job.Digest = r.RequestDigest
+			e.jobs = append(e.jobs, r.Job)
 		}
 	}
 	for i := range e.jobs {
@@ -141,6 +160,8 @@ var searchRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_/-]*$`)
 var hashRE = regexp.MustCompile(`^(sha256:)?[a-f0-9]{12,64}$`)
 
 type Action struct {
+	IfMissing      bool              `json:"ifMissing,omitempty"`
+	RetryID        string            `json:"retryId,omitempty"`
 	CPU            int               `json:"cpuPercent"`
 	Memory         int               `json:"memoryMiB"`
 	Refresh        bool              `json:"refreshImages,omitempty"`
@@ -219,6 +240,17 @@ func (e *Engine) Handler(allowed map[string]bool) http.Handler {
 			} else {
 				output(w, 200, state)
 			}
+		case r.URL.Path == "/images/resolve" && r.Method == "GET":
+			result, err := e.resolveImage(ctx, r.URL.Query().Get("image"))
+			if err != nil {
+				status := http.StatusServiceUnavailable
+				if err.Error() == msgImageReference {
+					status = http.StatusBadRequest
+				}
+				failure(w, status, err)
+				return
+			}
+			output(w, 200, result)
 		case r.URL.Path == "/images/config" && r.Method == "GET":
 			result, err := e.docker.ImageConfig(r.Context(), r.URL.Query().Get("image"))
 			if err != nil {
@@ -271,6 +303,17 @@ func (e *Engine) Handler(allowed map[string]bool) http.Handler {
 			}
 		case r.URL.Path == "/jobs" && r.Method == "GET":
 			e.mu.Lock()
+			if id := r.URL.Query().Get("id"); id != "" {
+				defer e.mu.Unlock()
+				for _, j := range e.jobs {
+					if j.ID == id {
+						output(w, 200, j)
+						return
+					}
+				}
+				failure(w, 404, errors.New("Operation not found"))
+				return
+			}
 			jobs := []Job{}
 			for _, job := range e.jobs {
 				if !job.Hidden {
@@ -332,7 +375,7 @@ func (e *Engine) Handler(allowed map[string]bool) http.Handler {
 			}
 			_, managedErr := os.Stat(filepath.Join(dir, "workspace.json"))
 			resolved, _ := json.Marshal(project.Config)
-			output(w, 200, map[string]any{"previous": project.Previous != nil, "pending": project.Pending, "compose": string(resolved), "source": project.Compose, "revision": revision, "env": project.Env, "directory": project.Directory, "workspace": managedErr == nil})
+			output(w, 200, map[string]any{"previous": project.Previous != nil, "pending": project.Pending || retryableCreate(dir), "compose": string(resolved), "source": project.Compose, "revision": revision, "env": project.Env, "directory": project.Directory, "workspace": managedErr == nil && !project.Form})
 		case r.URL.Path == "/project/check" && r.Method == "POST":
 			var a Action
 			if !decode(w, r, &a) {
@@ -397,7 +440,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 func (e *Engine) admit(id, digest string) (Job, bool, error) {
 	for _, j := range e.jobs {
 		if j.ID == id {
-			if j.Digest != "" && j.Digest != digest {
+			if j.Digest == "" || j.Digest != digest {
 				return Job{}, false, errors.New("Operation identifier already used")
 			}
 			return j, true, nil
@@ -483,7 +526,7 @@ func (e *Engine) submit(a Action) (Job, error) {
 	if len(e.jobs) > 100 {
 		e.jobs = e.jobs[len(e.jobs)-100:]
 	}
-	if err := atomic(filepath.Join(e.root, "jobs.json"), e.jobs); err != nil {
+	if err := e.persistJobs(e.jobs); err != nil {
 		e.jobs = e.jobs[:len(e.jobs)-1]
 		return Job{}, err
 	}
@@ -518,7 +561,7 @@ func (e *Engine) submit(a Action) (Job, error) {
 			}
 		}
 		e.busy = false
-		_ = atomic(filepath.Join(e.root, "jobs.json"), e.jobs)
+		_ = e.persistJobs(e.jobs)
 		e.emit()
 	}()
 	return j, nil
@@ -526,28 +569,13 @@ func (e *Engine) submit(a Action) (Job, error) {
 func (e *Engine) State(ctx context.Context) (map[string]any, error) {
 	status := e.Check(ctx)
 	state := map[string]any{"engine": status, "containers": []Container{}, "images": []Image{}, "networks": []Network{}, "volumes": []Volume{}, "projects": []map[string]string{}}
-	entries, err := os.ReadDir(filepath.Join(e.root, "projects"))
-	if err != nil {
-		return nil, err
-	}
-	projects := []map[string]string{}
-	for _, v := range entries {
-		if v.IsDir() && !strings.HasPrefix(v.Name(), ".") {
-			project := map[string]string{"name": v.Name()}
-			if _, err := os.Stat(filepath.Join(e.root, "projects", v.Name(), "workspace.json")); err == nil {
-				project["editor"] = "compose"
-			}
-			projects = append(projects, project)
-		}
-	}
-	state["projects"] = projects
+	var cs []Container
 	migration, err := e.migration()
 	if err != nil {
 		return nil, err
 	}
 	state["migration"] = migration
 	if status.Engine != "" && status.Reachable {
-		var cs []Container
 		var images []Image
 		var networks []Network
 		var volumes struct{ Volumes []Volume }
@@ -556,6 +584,7 @@ func (e *Engine) State(ctx context.Context) (map[string]any, error) {
 		}
 		if cs != nil {
 			for i := range cs {
+				e.containerStatus(ctx, &cs[i])
 				if cs[i].Labels == nil {
 					cs[i].Labels = map[string]string{}
 				}
@@ -591,6 +620,11 @@ func (e *Engine) State(ctx context.Context) (map[string]any, error) {
 			state["volumes"] = volumes.Volumes
 		}
 	}
+	projects, err := e.inventory(cs)
+	if err != nil {
+		return nil, err
+	}
+	state["projects"] = projects
 	return state, nil
 }
 
@@ -631,6 +665,11 @@ func runCommand(ctx context.Context, dir string, config bool, args ...string) (s
 	var stderr bounded
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if config && err == nil {
+		if names := missingVariables(stderr.b.String()); len(names) > 0 {
+			return "", fmt.Errorf(msgMissingVariables, strings.Join(names, ", "))
+		}
+	}
 	if config && err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -657,8 +696,24 @@ func (e *Engine) compose(ctx context.Context, name string, args ...string) error
 		if err != nil {
 			return err
 		}
-		for _, entry := range w.Config["services"].(map[string]any) {
-			svc := entry.(map[string]any)
+		services, _ := w.Config["services"].(map[string]any)
+		if len(services) == 0 {
+			return errors.New(msgProjectUnreadable)
+		}
+		for _, entry := range services {
+			svc, ok := entry.(map[string]any)
+			if !ok {
+				return errors.New(msgProjectUnreadable)
+			}
+			if w.ProjectID != "" {
+				labels, _ := svc["labels"].(map[string]any)
+				if labels == nil {
+					labels = map[string]any{}
+				}
+				labels[projectLabel] = w.ProjectID
+				svc["labels"] = labels
+			}
+			strictBinds(svc)
 			ref, _ := svc["image"].(string)
 			if id := w.ImageIDs[ref]; id != "" {
 				svc["image"] = id
@@ -700,6 +755,9 @@ func (e *Engine) execute(ctx context.Context, a Action) error {
 		return e.Setup(ctx, a)
 	}
 	if a.Action == "engine.start" {
+		if err := e.checkEngineLaunch(ctx); err != nil {
+			return err
+		}
 		_, err := command(ctx, "", "systemctl", "start", "docker")
 		return err
 	}
@@ -712,61 +770,31 @@ func (e *Engine) execute(ctx context.Context, a Action) error {
 		return e.move(ctx, a)
 	case "project.apply":
 		return e.applyProject(ctx, a)
-	case "project.save", "image.create":
-		if _, err := os.Stat(filepath.Join(e.root, "projects", a.Target, "workspace.json")); err == nil {
-			return errors.New("Edit this project in the Compose workspace")
-		}
+	case "image.create":
 		return e.saveProject(ctx, a)
-	case "project.start":
-		dir := filepath.Join(e.root, "projects", a.Target)
-		if _, err := os.Stat(filepath.Join(dir, "workspace.json")); err == nil {
-			workspace, _, err := readProject(dir)
-			if err != nil {
-				return err
-			}
-			host, err := e.docker.HostPlatform(ctx)
-			if err != nil {
-				return err
-			}
-			services, _ := workspace.Config["services"].(map[string]any)
-			pinned := len(workspace.ImageIDs) > 0
-			if pinned {
-				services, err = pinnedServices(services, workspace.ImageIDs)
-				if err != nil {
-					return err
-				}
-			}
-			images, err := e.inspectProjectImages(ctx, services, host)
-			if err != nil {
-				return err
-			}
-			ids, err := e.resolveProjectImages(ctx, a.ID, images)
-			if err != nil {
-				return err
-			}
-			if !pinned {
-				workspace.ImageIDs = ids
-			}
-			return e.launchWorkspace(ctx, a.Target, workspace)
+	case "project.save":
+		if a.Revision == "" || a.Plan == "" {
+			return errors.New(msgProjectChanged)
 		}
-		return e.compose(ctx, a.Target, "up", "-d", "--wait", "--wait-timeout", "120")
-	case "project.stop":
-		return e.compose(ctx, a.Target, "stop", "--timeout", "30")
-	case "project.restart":
-		return e.compose(ctx, a.Target, "restart", "--timeout", "30")
-	case "project.remove":
-		if err := e.compose(ctx, a.Target, "down", "--timeout", "30"); err != nil {
-			return err
-		}
-		return os.Rename(filepath.Join(e.root, "projects", a.Target), filepath.Join(e.root, "projects", ".removed-"+a.ID))
+		return e.applyProject(ctx, a)
+	case "project.start", "project.stop", "project.restart", "project.remove":
+		return e.lifecycle(ctx, a)
 	case "image.pull":
 		if err := validImage(a.Image); err != nil {
 			return err
+		}
+		if a.IfMissing {
+			return e.ensureLocalImage(ctx, a)
 		}
 		return e.pull(ctx, a.Image, "")
 	case "container.start", "container.stop", "container.restart", "container.remove":
 		if !hashRE.MatchString(a.Target) {
 			return errors.New("Invalid container identifier")
+		}
+		if a.Action == "container.start" || a.Action == "container.restart" {
+			if err := e.checkContainerLaunch(ctx, a.Target); err != nil {
+				return err
+			}
 		}
 		method, path := "POST", "/containers/"+a.Target+"/"+strings.TrimPrefix(a.Action, "container.")
 		if a.Action == "container.remove" {
@@ -812,109 +840,40 @@ func validImage(s string) error {
 	return nil
 }
 func (e *Engine) saveProject(ctx context.Context, a Action) error {
-	if !nameRE.MatchString(a.Target) {
+	if a.Action != "image.create" || !nameRE.MatchString(a.Target) {
 		return errors.New(msgProjectNameRule)
 	}
 	dir := filepath.Join(e.root, "projects", a.Target)
-	_, statErr := os.Stat(dir)
-	var existing []Container
-	if err := e.docker.Call(ctx, "GET", "/containers/json?all=1", nil, &existing); err != nil {
-		return err
-	}
-	for _, c := range existing {
-		if c.Labels["com.docker.compose.project"] == a.Target && os.IsNotExist(statErr) {
-			return errors.New(msgExternalProject)
-		}
-	}
-	if a.Action == "image.create" {
-		detail, err := e.docker.ImageConfig(ctx, a.Image)
-		if err != nil {
-			return err
-		}
-		if detail.PlatformCheck.Status != "compatible" {
-			return errors.New(msgImageIncompatible)
-		}
-		a.Image = detail.ID
-
-		if statErr == nil && !retryableCreate(dir) {
+	if _, err := os.Stat(dir); err == nil {
+		if !allowedRetry(dir, a) {
 			return errors.New(msgProjectExists)
 		}
-		raw, err := imageCompose(a)
+		_, revision, err := readProject(dir)
 		if err != nil {
 			return err
 		}
-		ports := a.Ports
-		if retryableCreate(dir) {
-			ports = nil
-			for _, binding := range a.Ports {
-				if !ownsBinding(existing, a.Target, binding) {
-					ports = append(ports, binding)
-				}
-			}
-		}
-		if err = portsFree(ports); err != nil {
-			return err
-		}
-		a.Compose = string(raw)
+		a.Revision = revision
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-	if strings.TrimSpace(a.Compose) == "" {
-		return errors.New("Compose content is required")
-	}
-	staging, err := os.MkdirTemp(filepath.Join(e.root, "projects"), ".draft-")
+	detail, err := e.docker.ImageConfig(ctx, a.Image)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(staging)
-	if err = os.WriteFile(filepath.Join(staging, "compose.yaml"), []byte(a.Compose), 0600); err != nil {
-		return err
+	if detail.PlatformCheck.Status != "compatible" {
+		return errors.New(msgImageIncompatible)
 	}
-	if err = os.WriteFile(filepath.Join(staging, ".env"), []byte(a.Env), 0600); err != nil {
-		return err
-	}
-	e.stage(a.ID, "Validating Compose")
-	raw, err := command(ctx, staging, "docker", "compose", "--project-name", a.Target, "--project-directory", staging, "-f", filepath.Join(staging, "compose.yaml"), "config", "--format", "json")
+	a.Image = detail.ID
+	raw, err := imageCompose(a)
 	if err != nil {
 		return err
 	}
-	var config map[string]any
-	if err = json.Unmarshal([]byte(raw), &config); err != nil {
-		return errors.New("Cannot parse Compose configuration")
-	}
-	var dockerInfo struct{ DockerRootDir string }
-	if err = e.docker.Call(ctx, "GET", "/info", nil, &dockerInfo); err != nil {
-		return err
-	}
-	if !filepath.IsAbs(dockerInfo.DockerRootDir) {
-		return errors.New("Docker data directory is unavailable")
-	}
-	if err = validateCompose(config, dockerInfo.DockerRootDir, e.root); err != nil {
-		return err
-	}
-	delete(config, "name")
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	if previous, err := os.ReadFile(filepath.Join(dir, "compose.json")); err == nil {
-		if err = os.WriteFile(filepath.Join(dir, "compose.previous.json"), previous, 0600); err != nil {
-			return err
-		}
-	}
-	if err = atomic(filepath.Join(dir, "compose.json"), config); err != nil {
-		return err
-	}
-	if a.Action == "image.create" {
-		if err = atomic(filepath.Join(dir, "pending-create.json"), map[string]bool{"pending": true}); err != nil {
-			return err
-		}
-	}
-	e.stage(a.ID, "Downloading images and starting services")
-	if err = e.compose(ctx, a.Target, "up", "-d", "--wait", "--wait-timeout", "120"); err != nil {
-		return err
-	}
-	if err = os.Remove(filepath.Join(dir, "pending-create.json")); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+	a.Compose = string(raw)
+	a.Env = ""
+	a.Directory = ""
+	a.Refresh = false
+	a.Rollback = false
+	return e.applyProject(ctx, a)
 }
 func validateCompose(config map[string]any, protectedRoots ...string) error {
 	services, ok := config["services"].(map[string]any)
@@ -925,6 +884,12 @@ func validateCompose(config map[string]any, protectedRoots ...string) error {
 		s, ok := value.(map[string]any)
 		if !ok {
 			return errors.New("Invalid service")
+		}
+		labels, _ := s["labels"].(map[string]any)
+		for _, reserved := range []string{projectLabel, restoredLabel} {
+			if _, found := labels[reserved]; found {
+				return fmt.Errorf(msgReservedLabel, reserved)
+			}
 		}
 		for _, key := range []string{"privileged", "pid", "ipc", "uts", "userns_mode", "cgroup_parent", "cap_add", "gpus", "devices", "device_cgroup_rules", "security_opt", "sysctls", "runtime", "volumes_from"} {
 			if value, ok := s[key]; ok && value != nil && fmt.Sprint(value) != "false" && fmt.Sprint(value) != "" && fmt.Sprint(value) != "[]" {
@@ -1120,7 +1085,7 @@ func (e *Engine) clearHistory() error {
 			jobs[i].Hidden = true
 		}
 	}
-	if err := atomic(filepath.Join(e.root, "jobs.json"), jobs); err != nil {
+	if err := e.persistJobs(jobs); err != nil {
 		return err
 	}
 	e.jobs = jobs
