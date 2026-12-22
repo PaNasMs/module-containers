@@ -7,7 +7,7 @@ sources, pulls images, creates containers from forms and manages images, network
 volumes and the Docker data directory. Project website:
 <https://panasms.github.io/>.
 
-The module is a preview. The current version is 0.2.6. It requires PaNasMs core
+The module is a preview. The current version is 0.2.7. It requires PaNasMs core
 `>=0.2.27,<0.3.0` and module API 1, and is published for ARM64 and AMD64.
 
 ## Install
@@ -35,7 +35,7 @@ check this. Docker access is root-level access to the host, not a sandbox.
   metadata before the pull and the local image configuration after it. The status
   is "unknown" when metadata is missing or the CPU variant cannot be verified. The
   check does not cover emulation or an application's resource needs.
-- Creates containers from downloaded images with forms for published ports,
+- Creates containers from a registry reference or a local image. The form covers published ports,
   environment variables, folders and networks. An optional web interface port adds
   an **Open web interface** link; the module does not assume that every published
   port serves HTTP.
@@ -43,8 +43,13 @@ check this. Docker access is root-level access to the host, not a sandbox.
   details, live resource use, logs and form-based settings.
 - Lists images, networks and named volumes, and creates and removes networks and
   volumes. Applications can share external bridge networks.
-- Groups the containers of a multi-container Compose project in one row group. A
-  single-container project is one row, and standalone containers are not grouped.
+- Groups containers by the saved Compose services and replica counts. A project
+  with one configured and observed container takes one row. Missing services,
+  extra replicas, one-off containers, and services removed from the configuration
+  stay visible. Project actions name the whole project. **Repair project** starts
+  missing services from the saved configuration and pinned local images.
+- Shows health checks, exit codes, restarts and out-of-memory events when
+  Docker reports them. The detail view includes the last health check output.
 - Moves the Docker data directory offline with a recovery journal (see below).
 - Runs operations on the server, keeps them across page reloads and reports
   progress through WebSocket updates, Tasks and the top bar.
@@ -131,6 +136,20 @@ current data before restoring a configuration.
 
 ## Creating a container
 
+In **Create from image**, enter a short name such as `nginx`, a tag such as
+`redis:7`, a digest reference, or a full registry address such as
+`registry.example.org:5000/team/web:1.2`. You can also paste a
+`docker pull` command with a single image, a Docker Hub repository link,
+or an HTTPS registry address. The module converts links to Docker references.
+Docker handles transport and authentication. Enter credentials in registry
+settings. Links with embedded credentials, query strings or fragments are rejected.
+
+**Check image** looks for a local copy. You can also choose a downloaded
+image directly, even when Docker Hub is offline. For a missing image, review
+the resolved tag and choose **Download image**. The download runs in Tasks.
+The form loads exposed ports, environment settings and volumes from the
+downloaded image and uses its local ID for creation.
+
 The form checks the name, image, port mappings, NAS port availability and the web
 interface port before it starts a background operation (`POST action/check`;
 `POST action` repeats the check and answers 409 on a problem). Each problem is shown
@@ -148,9 +167,33 @@ address and closing it right away.
 Default mappings publish the ports the image declares, on all IPv4 interfaces and
 with the protocols the image declares. You can edit or remove them.
 
-If a container's first start fails, its project data is kept. Creating it again
-with the same name reconciles the existing project instead of failing because the
-name or its own ports are already in use.
+If the first launch fails, reopen the failed task to correct the settings or
+retry the saved project. A fresh creation with the same name cannot overwrite
+it. A successful launch closes the original retry.
+For an unfinished creation from an older version, open the saved project,
+correct its configuration and review it before applying the changes.
+
+The settings form and Compose editor check the current revision and the
+deployment plan before applying changes. A second tab with an older revision
+must reload. The plan lists affected Backup plans when Backup is available.
+Backup 0.1.14 checks service, replica and storage identity after recreation.
+Older plans without a project ID may require selecting the replacement once.
+Isolated restores no longer inherit project membership.
+
+The module checks host paths and records the mounted filesystem for each
+bind. It checks again before a managed launch, restart or rollback and asks
+Compose to leave missing paths absent. Old projects acquire these records
+when next applied or started. Each deployed service carries a digest of its
+binds so the panel can still check a container left behind by a later edit.
+
+Before starting the daemon, the panel reads restart policies and mount
+metadata in the Docker data directory. It checks managed containers that
+Docker can start automatically. A missing disk for one such container can
+block daemon startup until the disk is reconnected. An inactive project
+without an automatic restart does not block the other applications.
+Docker can also start independently at boot. Keep automatic mount ordering
+in place for every data disk. A direct Docker restart bypasses the panel’s
+filesystem identity check.
 
 User-correctable server messages are translated through the `server.*` locale
 keys, and a Go test fails when a message has no entry.

@@ -428,6 +428,8 @@ try {
             );
           }
           if (testCompose) {
+            await expect(dialog).toHaveCount(0);
+            await expect(removeTrigger).toBeFocused();
             const button = (name) =>
               page.getByRole("button", { name, exact: true });
             await button(t.edit + " · example").press("Enter");

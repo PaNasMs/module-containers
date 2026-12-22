@@ -359,7 +359,7 @@ func TestInstalledWorkspaceRollback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	dir := filepath.Join(e.root, "projects", name)
-	a := Action{Target: name, Compose: "services:\n  web:\n    image: alpine:latest\n    command: [sleep, '180']\n    network_mode: none\n    mem_limit: 64m\n    cpus: 0.25\n    environment:\n      QA_VERSION: ${QA_VERSION}\n", Env: "QA_VERSION=first"}
+	a := Action{Target: name, Compose: "services:\n  web:\n    image: alpine:latest\n    command: [sleep, '180']\n    network_mode: none\n    mem_limit: 64m\n    cpus: 0.25\n    environment:\n      QA_VERSION: ${QA_VERSION}\n      LITERAL: $$NOT_SET\n", Env: "QA_VERSION=first"}
 	for i := range 3 {
 		if i > 0 {
 			_, revision, err := readProject(dir)
@@ -404,6 +404,10 @@ func TestInstalledWorkspaceRollback(t *testing.T) {
 		}
 		if id == "" {
 			t.Fatal("test container missing")
+		}
+		literal, err := command(ctx, "", "docker", "exec", id, "printenv", "LITERAL")
+		if err != nil || strings.TrimSpace(literal) != "$NOT_SET" {
+			t.Fatal(i, literal, err)
 		}
 		value, err := command(ctx, "", "docker", "exec", id, "printenv", "QA_VERSION")
 		if err != nil || strings.TrimSpace(value) != []string{"first", "second", "first"}[i] {

@@ -19,7 +19,27 @@ type Draft = {
   directory: string;
   revision: string;
 };
-type Plan = {
+type BackupScope = {projectId?: string; containerIds?: string[]};
+type ApplicationPlan = {name:string; sources: {kind:string; path:string; application?: {service?: {projectId:string}}}[]};
+
+export function BackupImpact({plan}:{plan: BackupScope}) {
+  const relevant = !!plan.projectId || !!plan.containerIds?.length;
+  const plans = useQuery({
+    queryKey: ["containers","backup-impact",plan.projectId,plan.containerIds],
+    enabled: relevant, retry: false, gcTime: 0,
+    queryFn: async () => {
+      const result = await request<{plans: ApplicationPlan[]}>("module-api/backup/state","GET");
+      return (result.plans ?? []).filter(p=>p.sources.some(s=>s.kind==="container" &&
+        (plan.containerIds?.includes(s.path) || (plan.projectId && s.application?.service?.projectId === plan.projectId)))).map(p=>p.name);
+    },
+  });
+  if (!relevant) return null;
+  if (plans.isError) return <Notice>{tr("plansUnknown")}</Notice>;
+  if (plans.isPending) return <p role="status">{tr("loading")}</p>;
+  return plans.data.length ? <Notice>{tr("plansAffected",{names: plans.data.join(", ")})}</Notice> : null;
+}
+
+type Plan = BackupScope & {
   rollback: boolean;
   images: { reference: string; status: string; id?: string }[];
   token: string;
@@ -479,6 +499,7 @@ function Editor({
       {error && <Notice error>{error}</Notice>}
       {plan && (
         <section className="compose-plan">
+          <BackupImpact plan={plan}/>
           <h3>{tr(plan.rollback ? "rollbackPlan" : "composePlan")}</h3>
           <p>
             {tr(

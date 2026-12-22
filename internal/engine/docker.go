@@ -112,13 +112,16 @@ func demux(raw []byte) string {
 }
 
 type Container struct {
-	ID     string            `json:"Id"`
-	Names  []string          `json:"Names"`
-	Image  string            `json:"Image"`
-	State  string            `json:"State"`
-	Status string            `json:"Status"`
-	Labels map[string]string `json:"Labels"`
-	Ports  []Port            `json:"Ports"`
+	HealthStatus string            `json:"HealthStatus,omitempty"`
+	ExitCode     *int              `json:"ExitCode,omitempty"`
+	OOMKilled    bool              `json:"OOMKilled,omitempty"`
+	ID           string            `json:"Id"`
+	Names        []string          `json:"Names"`
+	Image        string            `json:"Image"`
+	State        string            `json:"State"`
+	Status       string            `json:"Status"`
+	Labels       map[string]string `json:"Labels"`
+	Ports        []Port            `json:"Ports"`
 }
 type Port struct {
 	IP          string
