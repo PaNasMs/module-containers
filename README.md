@@ -170,6 +170,8 @@ with the protocols the image declares. You can edit or remove them.
 If the first launch fails, reopen the failed task to correct the settings or
 retry the saved project. A fresh creation with the same name cannot overwrite
 it. A successful launch closes the original retry.
+For an unfinished creation from an older version, open the saved project,
+correct its configuration and review it before applying the changes.
 
 The settings form and Compose editor check the current revision and the
 deployment plan before applying changes. A second tab with an older revision
@@ -181,9 +183,17 @@ Isolated restores no longer inherit project membership.
 The module checks host paths and records the mounted filesystem for each
 bind. It checks again before a managed launch, restart or rollback and asks
 Compose to leave missing paths absent. Old projects acquire these records
-when next applied or started. Docker can also start containers independently
-at boot. Keep automatic mount ordering in place for every data disk. A direct
-Docker restart bypasses the panel’s filesystem identity check.
+when next applied or started. Each deployed service carries a digest of its
+binds so the panel can still check a container left behind by a later edit.
+
+Before starting the daemon, the panel reads restart policies and mount
+metadata in the Docker data directory. It checks managed containers that
+Docker can start automatically. A missing disk for one such container can
+block daemon startup until the disk is reconnected. An inactive project
+without an automatic restart does not block the other applications.
+Docker can also start independently at boot. Keep automatic mount ordering
+in place for every data disk. A direct Docker restart bypasses the panel’s
+filesystem identity check.
 
 User-correctable server messages are translated through the `server.*` locale
 keys, and a Go test fails when a message has no entry.

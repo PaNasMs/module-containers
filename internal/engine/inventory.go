@@ -93,7 +93,7 @@ func (e *Engine) inventory(containers []Container) ([]projectSummary, error) {
 		}
 		dir := filepath.Join(e.root, "projects", v.Name())
 		w, rev, err := readProject(dir)
-		p := projectSummary{Name: v.Name(), Revision: rev, ProjectID: w.ProjectID, Pending: w.Pending || retryableCreate(dir), Services: serviceSummaries(w.Config)}
+		p := projectSummary{Name: v.Name(), Revision: rev, ProjectID: w.ProjectID, Pending: w.Pending, Services: serviceSummaries(w.Config)}
 		if err == nil && !w.Form {
 			p.Editor = "compose"
 		}

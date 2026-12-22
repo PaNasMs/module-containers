@@ -36,7 +36,7 @@ func (e *Engine) lifecycle(ctx context.Context, a Action) error {
 	if a.Revision == "" || a.Revision != revision {
 		return errors.New(msgProjectChanged)
 	}
-	if a.Action == "project.restart" && (w.Pending || retryableCreate(dir)) {
+	if a.Action == "project.restart" && w.Pending {
 		return errors.New(msgProjectChanged)
 	}
 	var containers []Container
@@ -111,9 +111,13 @@ func (e *Engine) lifecycle(ctx context.Context, a Action) error {
 }
 
 func allowedRetry(dir string, a Action) bool {
-	w, _, err := readProject(dir)
-	if err != nil || !w.Pending || w.CreationID == "" || !w.Form {
+	w, revision, err := readProject(dir)
+	if err != nil || !w.Pending || !w.Form {
 		return false
+	}
+	if w.CreationID == "" {
+		// Legacy markers carried no operation ID. Require the exact saved draft.
+		return w.ProjectID == "" && revision != "" && revision == a.Revision
 	}
 	return w.CreationID == a.RetryID || w.CreationID == a.ID
 }

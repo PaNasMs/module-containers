@@ -31,6 +31,7 @@ type workspaceRevision struct {
 	projectDraft
 	ImageIDs   map[string]string `json:"imageIDs"`
 	ConfigHash string            `json:"configHash"`
+	Normalized bool              `json:"normalized,omitempty"`
 }
 type savedWorkspace struct {
 	ProjectID  string             `json:"projectId,omitempty"`
@@ -68,6 +69,9 @@ func readProject(dir string) (savedWorkspace, string, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "workspace.json"))
 	if err == nil {
 		err = json.Unmarshal(data, &w)
+		if err == nil && w.ProjectID == "" && !w.Form {
+			replaceDollars(w.Config, "$$", "$")
+		}
 		return w, fingerprint(data), err
 	}
 	if !os.IsNotExist(err) {
@@ -79,6 +83,7 @@ func readProject(dir string) (savedWorkspace, string, error) {
 	}
 	err = json.Unmarshal(data, &w.Config)
 	w.Form = true
+	w.Pending = legacyPending(dir)
 	w.Compose = strings.ReplaceAll(string(data), "$", "$$")
 	return w, fingerprint(data), err
 }
@@ -245,13 +250,17 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 		return w, plan, errors.New("Could not read the resolved Compose configuration")
 	}
 	delete(w.Config, "name")
+	// Older rollback records hashed Compose's escaped output.
+	if a.Rollback && !previous.Previous.Normalized && previous.Previous.ConfigHash != fingerprint(w.Config) {
+		return w, plan, errors.New(msgRollbackChanged)
+	}
 	// Compose config escapes literal dollars for reuse as input. Keep the resolved
 	// form values unescaped here and escape once when writing the runtime file.
 	replaceDollars(w.Config, "$$", "$")
 	if err = validateCompose(w.Config, info.DockerRootDir, e.root); err != nil {
 		return w, plan, err
 	}
-	if a.Rollback && previous.Previous.ConfigHash != fingerprint(w.Config) {
+	if a.Rollback && previous.Previous.Normalized && previous.Previous.ConfigHash != fingerprint(w.Config) {
 		return w, plan, errors.New(msgRollbackChanged)
 	}
 	expected := previous.Storage
@@ -333,13 +342,14 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 			plan.Services = append(plan.Services, servicePlan{Name: name, Change: "orphan"})
 		}
 	}
+	imageServices := services
 	if a.Rollback {
-		services, err = pinnedServices(services, w.ImageIDs)
+		imageServices, err = pinnedServices(services, w.ImageIDs)
 		if err != nil {
 			return w, plan, err
 		}
 	}
-	plan.Images, err = e.inspectProjectImages(ctx, services, Platform{OS: info.OSType, Architecture: archName(info.Architecture)})
+	plan.Images, err = e.inspectProjectImages(ctx, imageServices, Platform{OS: info.OSType, Architecture: archName(info.Architecture)})
 	if err != nil {
 		return w, plan, err
 	}
@@ -386,9 +396,6 @@ func (e *Engine) applyProject(ctx context.Context, a Action) error {
 		return errors.New(msgProjectChanged)
 	}
 	recoverPins(&prior)
-	if retryableCreate(dir) {
-		prior.Pending = true
-	}
 	w.Previous = previousRevision(prior, w)
 	var observed []Container
 	if err = e.docker.Call(ctx, "GET", "/containers/json?all=1", nil, &observed); err != nil {
@@ -420,7 +427,7 @@ func previousRevision(prior, next savedWorkspace) *workspaceRevision {
 	if prior.projectDraft == next.projectDraft && maps.Equal(prior.ImageIDs, next.ImageIDs) && fingerprint(prior.Config) == fingerprint(next.Config) {
 		return prior.Previous
 	}
-	return &workspaceRevision{projectDraft: prior.projectDraft, ImageIDs: prior.ImageIDs, ConfigHash: fingerprint(prior.Config), Storage: prior.Storage, Form: prior.Form}
+	return &workspaceRevision{projectDraft: prior.projectDraft, ImageIDs: prior.ImageIDs, ConfigHash: fingerprint(prior.Config), Normalized: true, Storage: prior.Storage, Form: prior.Form}
 }
 
 func pinnedServices(services map[string]any, ids map[string]string) (map[string]any, error) {
@@ -468,9 +475,8 @@ func (e *Engine) launchWorkspace(ctx context.Context, name string, w savedWorksp
 	if err := atomic(path, w); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(filepath.Dir(path), "pending-create.json")); err != nil && !os.IsNotExist(err) {
-		return err
-	}
+	// The committed workspace supersedes any legacy marker, even if cleanup fails.
+	_ = os.Remove(filepath.Join(filepath.Dir(path), "pending-create.json"))
 	return nil
 }
 

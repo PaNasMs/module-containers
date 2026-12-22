@@ -268,6 +268,10 @@ func retryableCreate(dir string) bool {
 		w, _, err := readProject(dir)
 		return err == nil && w.Pending && w.CreationID != "" && w.Form
 	}
+	return legacyPending(dir)
+}
+
+func legacyPending(dir string) bool {
 	raw, err := os.ReadFile(filepath.Join(dir, "pending-create.json"))
 	var state struct {
 		Pending bool `json:"pending"`

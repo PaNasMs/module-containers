@@ -32,6 +32,7 @@ try {
     ["ru", "dark", 320, "lost-reply"],
     ["uk", "light", 768, "refused"],
     ["en", "light", 1440, "unknown-job"],
+    ["ru", "light", 390, "expired-job"],
   ]) {
     const t = JSON.parse(await readFile(new URL(`../frontend/locales/${lang}.json`, import.meta.url), "utf8"));
     const page = await browser.newPage({ viewport: { width, height: 900 } });
@@ -95,7 +96,7 @@ try {
         if (!id) return route.fulfill({ json: [] });
         assert.equal(id, pulls.at(-1)?.id);
         if (!jobsAvailable) return route.fulfill({ status: 503, json: { error: "Polling unavailable" } });
-        if (!downloadsAccepted) return route.fulfill({ status: 404, json: { error: "Operation not found" } });
+        if (!downloadsAccepted || (scenario === "expired-job" && downloadsAccepted === 1)) return route.fulfill({ status: 404, json: { error: "Operation not found" } });
         return route.fulfill({ json: {
           id, action: "image.pull", target: privateReference, status,
           ...(status === "failed" ? { error: "Registry temporarily unavailable" } : {}),
@@ -171,6 +172,14 @@ try {
         await expect(button(t.imageRetryDownload)).toHaveCount(0);
         jobsAvailable = true;
         await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", privateReference))).toBeVisible();
+      } else if (scenario === "expired-job") {
+        await expect(button(t.imageChooseDifferent)).toBeVisible();
+        await button(t.imageChooseDifferent).press("Enter");
+        await image.fill(privateURL);
+        await image.press("Enter");
+        await button(t.imageDownload).press("Enter");
+        await expect.poll(() => downloadsAccepted).toBe(2);
+        assert.notEqual(pulls[0].id, pulls[1].id);
       } else if (scenario === "refused") {
         await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", privateReference))).toBeVisible();
         status = "failed";

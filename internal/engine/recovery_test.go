@@ -223,6 +223,75 @@ func TestFormSaveFailureAndRollback(t *testing.T) {
 	}
 }
 
+func TestLegacyCreationRecovery(t *testing.T) {
+	e, _, a := recoveryEngine(t)
+	dir := filepath.Join(e.root, "projects", a.Target)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "compose.json"), []byte(`{"services":{"app":{"image":"wrong"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "pending-create.json")
+	if err := atomic(marker, map[string]bool{"pending": true}); err != nil {
+		t.Fatal(err)
+	}
+	w, revision, err := readProject(dir)
+	if err != nil || !w.Pending || allowedRetry(dir, a) {
+		t.Fatal("expected a pending form that requires an explicit revision", err)
+	}
+	a.Revision = revision
+	if err := e.saveProject(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomic(marker, map[string]bool{"pending": true}); err != nil {
+		t.Fatal(err)
+	}
+	after, _, err := readProject(dir)
+	if err != nil || after.Pending || !after.Form || allowedRetry(dir, a) || !strings.Contains(after.Compose, a.Image) {
+		t.Fatal("legacy creation not closed", err)
+	}
+}
+
+func TestLegacyRollbackAndReplicaPlan(t *testing.T) {
+	e, _, a := recoveryEngine(t)
+	dir := filepath.Join(e.root, "projects", a.Target)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	source := fmt.Sprintf(`{"services":{"app":{"image":"%s","deploy":{"replicas":2},"environment":{"PRICE":"$$12"}}}}`, a.Image)
+	var config map[string]any
+	if err := json.Unmarshal([]byte(source), &config); err != nil {
+		t.Fatal(err)
+	}
+	w := savedWorkspace{Config: config, projectDraft: projectDraft{Compose: source}, ImageIDs: map[string]string{a.Image: a.Image}}
+	w.Previous = &workspaceRevision{projectDraft: w.projectDraft, ImageIDs: w.ImageIDs, ConfigHash: fingerprint(config)}
+	if err := atomic(filepath.Join(dir, "workspace.json"), w); err != nil {
+		t.Fatal(err)
+	}
+	e.docker.Client.Transport.(dockerStub)["/containers/json"] = `[{"Id":"first","Labels":{"com.docker.compose.project":"example","com.docker.compose.service":"app"}},{"Id":"second","Labels":{"com.docker.compose.project":"example","com.docker.compose.service":"app"}}]`
+	_, rev, err := readProject(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollback := Action{Target: a.Target, Revision: rev, Rollback: true, Action: "project.apply"}
+	candidate, plan, err := e.prepareProject(context.Background(), rollback)
+	if err != nil || len(plan.Services) != 1 || plan.Services[0].Change != "unchanged" || strings.Contains(fmt.Sprint(candidate.Config), "$$12") {
+		t.Fatal(plan.Services, err)
+	}
+	w.Previous.Compose = strings.ReplaceAll(source, "$$12", "$$13")
+	if err := atomic(filepath.Join(dir, "workspace.json"), w); err != nil {
+		t.Fatal(err)
+	}
+	_, rollback.Revision, err = readProject(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = e.prepareProject(context.Background(), rollback); err == nil || err.Error() != msgRollbackChanged {
+		t.Fatal("modified legacy rollback accepted", err)
+	}
+}
+
 func TestRefuseChangedOrDisconnectedStorage(t *testing.T) {
 	e, _, a := recoveryEngine(t)
 	ctx := context.Background()
@@ -238,13 +307,52 @@ func TestRefuseChangedOrDisconnectedStorage(t *testing.T) {
 	if err != nil || !strings.Contains(strings.ReplaceAll(string(data), " ", ""), `"create_host_path":false`) {
 		t.Fatal(string(data), err)
 	}
-	_, rev, err := readProject(dir)
+	w, rev, err := readProject(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	root := t.TempDir()
+	record := filepath.Join(root, "containers", strings.Repeat("c", 64))
+	if err := os.MkdirAll(record, 0700); err != nil {
+		t.Fatal(err)
+	}
+	labels := map[string]string{composeProject: a.Target, projectLabel: w.ProjectID, storageLabel: fingerprint(w.Storage)}
+	if !strings.Contains(string(data), labels[storageLabel]) {
+		t.Fatal("missing container bind digest")
+	}
+	mounts := []containerMount{{Type: "bind", Source: path}}
+	setPolicy := func(policy string, stopped bool) {
+		t.Helper()
+		if err := atomic(filepath.Join(record, "hostconfig.json"), map[string]any{"RestartPolicy": map[string]string{"Name": policy}}); err != nil {
+			t.Fatal(err)
+		}
+		config := map[string]any{"Config": map[string]any{"Labels": labels}, "HasBeenManuallyStopped": stopped, "MountPoints": map[string]containerMount{"/data": mounts[0]}}
+		if err := atomic(filepath.Join(record, "config.v2.json"), config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPolicy("unless-stopped", false)
+	if err := os.Mkdir(filepath.Join(e.root, "projects", "empty"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.checkEngineLaunch(ctx, root); err != nil {
+		t.Fatal(err)
+	}
 	device.UUID = "replacement"
-	if err = e.checkEngineLaunch(ctx); err == nil {
+	if err = e.checkEngineLaunch(ctx, root); err == nil {
 		t.Fatal("engine launch accepted a replacement volume")
+	}
+	setPolicy("no", false)
+	if err = e.checkEngineLaunch(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	setPolicy("unless-stopped", true)
+	if err = e.checkEngineLaunch(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	setPolicy("always", true)
+	if err = e.checkEngineLaunch(ctx, root); err == nil {
+		t.Fatal("ignored automatic restart")
 	}
 	for _, op := range []string{"project.start", "project.restart"} {
 		if err = e.lifecycle(ctx, Action{Target: a.Target, Action: op, Revision: rev}); err == nil || !strings.Contains(err.Error(), path) {
@@ -258,6 +366,14 @@ func TestRefuseChangedOrDisconnectedStorage(t *testing.T) {
 	if err = e.lifecycle(ctx, Action{Target: a.Target, Action: "project.start", Revision: rev}); err == nil {
 		t.Fatal("missing bind accepted")
 	}
+	w.Storage, w.Previous = nil, nil
+	if err := atomic(filepath.Join(dir, "workspace.json"), w); err != nil {
+		t.Fatal(err)
+	}
+	device.UUID = "replacement"
+	if err := e.checkBinds(ctx, labels, mounts); err == nil {
+		t.Fatal("orphan lost storage identity")
+	}
 }
 
 func TestPersistedOperationIdentity(t *testing.T) {
@@ -269,14 +385,23 @@ func TestPersistedOperationIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := restored.admit("request-01", "digest"); err != nil || !ok {
+	if _, ok, err := restored.admit(Action{ID: "request-01"}, "digest"); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if _, _, err := restored.admit("request-01", "different"); err == nil {
+	if _, _, err := restored.admit(Action{ID: "request-01"}, "different"); err == nil {
 		t.Fatal("conflicting retry accepted")
 	}
 	data, _ := json.Marshal(restored.jobs)
 	if strings.Contains(string(data), "digest") {
 		t.Fatal("request digest exposed")
+	}
+	old := Action{ID: "legacy-job", Action: "project.stop", Target: "web"}
+	restored.jobs = []Job{{ID: old.ID, Action: old.Action, Target: old.Target, Status: "succeeded"}}
+	if j, err := restored.submit(old); err != nil || j.Status != "succeeded" || restored.busy {
+		t.Fatal(j, err)
+	}
+	old.Action = "project.remove"
+	if _, err := restored.submit(old); err == nil {
+		t.Fatal("legacy operation matched another action")
 	}
 }

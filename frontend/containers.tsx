@@ -758,7 +758,12 @@ function ContainerImageChoice({
       >{tr(retryResult ? "retry" : resolution ? error ? "imageRetryDownload" : "imageDownload" : "imageCheck")}</Button>}
       {unknown && !submitting && <Button disabled={job.isFetching} onClick={() => void job.refetch()}>{tr("imageCheckDownload")}</Button>}
       {canRepeat && !submitting && <Button onClick={() => void download(attempt)}>{tr("imageRetryDownload")}</Button>}
-      {unknown && !submitting && <Button onClick={() => { imageInput.current?.focus(); setAttempt(undefined); change(""); }}>{tr("imageChooseDifferent")}</Button>}
+      {unknown && !submitting && <Button onClick={() => {
+        if (imageDownloads.get(attempt.reference)?.id === attempt.id) imageDownloads.delete(attempt.reference);
+        imageInput.current?.focus();
+        setAttempt(undefined);
+        change("");
+      }}>{tr("imageChooseDifferent")}</Button>}
     </div>
   </section>;
 }

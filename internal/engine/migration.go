@@ -53,9 +53,6 @@ func within(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 func (e *Engine) move(ctx context.Context, a Action) error {
-	if err := e.checkEngineLaunch(ctx); err != nil {
-		return err
-	}
 	if m, err := e.migration(); err != nil {
 		return err
 	} else if m != nil {
@@ -81,6 +78,9 @@ func (e *Engine) move(ctx context.Context, a Action) error {
 	}
 	destination := filepath.Clean(a.Root)
 	source := filepath.Clean(info.DockerRootDir)
+	if err := e.checkEngineLaunch(ctx, source); err != nil {
+		return err
+	}
 	if within(source, destination) {
 		return errors.New("Source and destination must be separate directories")
 	}
@@ -115,6 +115,9 @@ func (e *Engine) move(ctx context.Context, a Action) error {
 	}
 	m := &Migration{OriginalDropIn: dropIn, HadDropIn: dropErr == nil, Old: source, New: destination, Mount: mount, Running: []string{}, Phase: "stopping"}
 	for _, c := range cs {
+		if err = e.checkContainerLaunch(ctx, c.ID); err != nil {
+			return err
+		}
 		m.Running = append(m.Running, c.ID)
 	}
 	if err = e.writeMigration(m); err != nil {
@@ -190,7 +193,7 @@ func (e *Engine) recoverMove(ctx context.Context) error {
 	if _, err = command(ctx, "", "systemctl", "daemon-reload"); err != nil {
 		return err
 	}
-	if err = e.checkEngineLaunch(ctx); err != nil {
+	if err = e.checkEngineLaunch(ctx, expected); err != nil {
 		return err
 	}
 	if _, err = command(ctx, "", "systemctl", "start", "docker"); err != nil {
@@ -203,6 +206,7 @@ func (e *Engine) recoverMove(ctx context.Context) error {
 	if filepath.Clean(info.DockerRootDir) != filepath.Clean(expected) {
 		return errors.New("Docker started with an unexpected data directory; transfer remains pending")
 	}
+	var blocked []error
 	for _, id := range m.Running {
 		var c struct{ State struct{ Running bool } }
 		if err = e.docker.Call(ctx, "GET", "/containers/"+id+"/json", nil, &c); err != nil {
@@ -210,12 +214,16 @@ func (e *Engine) recoverMove(ctx context.Context) error {
 		}
 		if !c.State.Running {
 			if err = e.checkContainerLaunch(ctx, id); err != nil {
-				return err
+				blocked = append(blocked, err)
+				continue
 			}
 			if err = e.docker.Call(ctx, "POST", "/containers/"+id+"/start", nil, nil); err != nil {
 				return err
 			}
 		}
+	}
+	if len(blocked) != 0 {
+		return errors.Join(blocked...)
 	}
 	return os.Rename(filepath.Join(e.root, "migration.json"), filepath.Join(e.root, "last-migration.json"))
 }

@@ -109,44 +109,85 @@ func (e *Engine) storageIdentity(ctx context.Context, path string) (storageIdent
 	return readStorage(ctx, path)
 }
 
-func (e *Engine) verifyStorage(ctx context.Context, saved storageSet) error {
-	for path, expected := range saved {
-		current, err := e.storageIdentity(ctx, path)
-		if err != nil {
-			return err
+const storageLabel = "com.panasms.bind-identity"
+
+type containerMount struct{ Type, Source string }
+
+// Do not query the Docker socket here. Socket activation can start the very
+// workloads whose mounts we need to verify. Read only daemon restart candidates.
+func (e *Engine) checkEngineLaunch(ctx context.Context, dataRoot string) error {
+	if !filepath.IsAbs(dataRoot) {
+		return errors.New("Docker data directory is unavailable")
+	}
+	root := filepath.Join(dataRoot, "containers")
+	entries, err := os.ReadDir(root)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || len(entry.Name()) != 64 || !hashRE.MatchString(entry.Name()) {
+			continue
 		}
-		if current != expected {
-			return fmt.Errorf(msgStorageChanged, path)
+		dir := filepath.Join(root, entry.Name())
+		var host struct{ RestartPolicy struct{ Name string } }
+		raw, err := os.ReadFile(filepath.Join(dir, "hostconfig.json"))
+		if err != nil || json.Unmarshal(raw, &host) != nil {
+			return fmt.Errorf(msgStorageUnknown, dir)
+		}
+		policy := host.RestartPolicy.Name
+		if policy != "always" && policy != "unless-stopped" {
+			continue
+		}
+		var c struct {
+			Config                 struct{ Labels map[string]string }
+			HasBeenManuallyStopped bool
+			HasBeenStartedBefore   *bool
+			MountPoints            map[string]containerMount
+		}
+		raw, err = os.ReadFile(filepath.Join(dir, "config.v2.json"))
+		if err != nil || json.Unmarshal(raw, &c) != nil {
+			return fmt.Errorf(msgStorageUnknown, dir)
+		}
+		if (c.HasBeenStartedBefore != nil && !*c.HasBeenStartedBefore) || (policy == "unless-stopped" && c.HasBeenManuallyStopped) {
+			continue
+		}
+		labels := c.Config.Labels
+		project := labels[composeProject]
+		if !nameRE.MatchString(project) || labels[restoredLabel] == "true" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(e.root, "projects", project)); os.IsNotExist(err) && labels[projectLabel] == "" {
+			continue
+		}
+		var mounts []containerMount
+		for _, mount := range c.MountPoints {
+			mounts = append(mounts, mount)
+		}
+		if err = e.checkBinds(ctx, labels, mounts); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// Docker can restart applications as soon as the daemon starts.
-func (e *Engine) checkEngineLaunch(ctx context.Context) error {
-	root := filepath.Join(e.root, "projects")
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() || !nameRE.MatchString(entry.Name()) {
-			continue
-		}
-		w, _, err := readProject(filepath.Join(root, entry.Name()))
-		if err != nil {
-			return errors.New(msgProjectUnreadable)
-		}
-		if _, err = e.storageFor(ctx, w.Config, w.Storage); err != nil {
-			return err
-		}
-		if w.Pending && w.Previous != nil {
-			if err = e.verifyStorage(ctx, w.Previous.Storage); err != nil {
-				return err
-			}
+// The digest stays on the container even when later deployments remove its service.
+func bindDigest(svc map[string]any, saved storageSet) string {
+	mounts, _ := svc["volumes"].([]any)
+	binds := storageSet{}
+	for _, entry := range mounts {
+		mount, _ := entry.(map[string]any)
+		path, _ := mount["source"].(string)
+		if identity, ok := saved[path]; ok && mount["type"] == "bind" {
+			binds[path] = identity
 		}
 	}
-	return nil
+	if len(binds) == 0 {
+		return ""
+	}
+	return fingerprint(binds)
 }
 
 func strictBinds(svc map[string]any) {
@@ -168,29 +209,34 @@ func strictBinds(svc map[string]any) {
 func (e *Engine) checkContainerLaunch(ctx context.Context, id string) error {
 	var c struct {
 		Config struct{ Labels map[string]string }
-		Mounts []struct{ Type, Source string }
+		Mounts []containerMount
 	}
 	if err := e.docker.Call(ctx, "GET", "/containers/"+id+"/json", nil, &c); err != nil {
 		return err
 	}
+	return e.checkBinds(ctx, c.Config.Labels, c.Mounts)
+}
+
+func (e *Engine) checkBinds(ctx context.Context, labels map[string]string, mounts []containerMount) error {
 	var saved, prior storageSet
-	name := c.Config.Labels[composeProject]
-	if nameRE.MatchString(name) && c.Config.Labels[restoredLabel] != "true" {
+	name := labels[composeProject]
+	if nameRE.MatchString(name) && labels[restoredLabel] != "true" {
 		w, _, err := readProject(filepath.Join(e.root, "projects", name))
-		if err != nil && !os.IsNotExist(err) {
+		if err != nil && (!os.IsNotExist(err) || labels[projectLabel] != "") {
 			return err
 		}
 		if err == nil {
-			if err = checkOwnership(name, w.ProjectID, []Container{{Labels: c.Config.Labels}}); err != nil {
+			if err = checkOwnership(name, w.ProjectID, []Container{{Labels: labels}}); err != nil {
 				return err
 			}
 			saved = w.Storage
-			if w.Pending && w.Previous != nil {
+			if w.Previous != nil {
 				prior = w.Previous.Storage
 			}
 		}
 	}
-	for _, m := range c.Mounts {
+	actual := storageSet{}
+	for _, m := range mounts {
 		if m.Type != "bind" {
 			continue
 		}
@@ -198,6 +244,7 @@ func (e *Engine) checkContainerLaunch(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
+		actual[m.Source] = identity
 		old, ok := saved[m.Source]
 		if !ok {
 			old, ok = prior[m.Source]
@@ -205,6 +252,9 @@ func (e *Engine) checkContainerLaunch(ctx context.Context, id string) error {
 		if ok && old != identity {
 			return fmt.Errorf(msgStorageChanged, m.Source)
 		}
+	}
+	if digest := labels[storageLabel]; digest != "" && digest != fingerprint(actual) {
+		return fmt.Errorf(msgStorageChanged, name)
 	}
 	return nil
 }

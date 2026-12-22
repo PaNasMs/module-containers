@@ -375,7 +375,7 @@ func (e *Engine) Handler(allowed map[string]bool) http.Handler {
 			}
 			_, managedErr := os.Stat(filepath.Join(dir, "workspace.json"))
 			resolved, _ := json.Marshal(project.Config)
-			output(w, 200, map[string]any{"previous": project.Previous != nil, "pending": project.Pending || retryableCreate(dir), "compose": string(resolved), "source": project.Compose, "revision": revision, "env": project.Env, "directory": project.Directory, "workspace": managedErr == nil && !project.Form})
+			output(w, 200, map[string]any{"previous": project.Previous != nil, "pending": project.Pending, "compose": string(resolved), "source": project.Compose, "revision": revision, "env": project.Env, "directory": project.Directory, "workspace": managedErr == nil && !project.Form})
 		case r.URL.Path == "/project/check" && r.Method == "POST":
 			var a Action
 			if !decode(w, r, &a) {
@@ -437,10 +437,11 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 
 // admit returns the job already accepted under this identifier (a repeated
 // request) or the reason a new one cannot start. The caller holds e.mu.
-func (e *Engine) admit(id, digest string) (Job, bool, error) {
+func (e *Engine) admit(a Action, digest string) (Job, bool, error) {
 	for _, j := range e.jobs {
-		if j.ID == id {
-			if j.Digest == "" || j.Digest != digest {
+		if j.ID == a.ID {
+			// Pre-upgrade records retained the action and target but no request digest.
+			if j.Action != a.Action || j.Target != a.Target || (j.Digest != "" && j.Digest != digest) {
 				return Job{}, false, errors.New("Operation identifier already used")
 			}
 			return j, true, nil
@@ -505,7 +506,7 @@ func (e *Engine) submit(a Action) (Job, error) {
 	sum := sha256.Sum256(raw)
 	digest := hex.EncodeToString(sum[:])
 	e.mu.Lock()
-	known, found, err := e.admit(a.ID, digest)
+	known, found, err := e.admit(a, digest)
 	e.mu.Unlock()
 	if found || err != nil {
 		return known, err
@@ -518,7 +519,7 @@ func (e *Engine) submit(a Action) (Job, error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if known, found, err = e.admit(a.ID, digest); found || err != nil {
+	if known, found, err = e.admit(a, digest); found || err != nil {
 		return known, err
 	}
 	j := Job{DisplayName: a.DisplayName, ID: a.ID, Action: a.Action, Target: a.Target, Status: "running", Stage: "Preparing", Created: time.Now(), Updated: time.Now(), Digest: digest}
@@ -711,6 +712,9 @@ func (e *Engine) compose(ctx context.Context, name string, args ...string) error
 					labels = map[string]any{}
 				}
 				labels[projectLabel] = w.ProjectID
+				if digest := bindDigest(svc, w.Storage); digest != "" {
+					labels[storageLabel] = digest
+				}
 				svc["labels"] = labels
 			}
 			strictBinds(svc)
@@ -755,10 +759,18 @@ func (e *Engine) execute(ctx context.Context, a Action) error {
 		return e.Setup(ctx, a)
 	}
 	if a.Action == "engine.start" {
-		if err := e.checkEngineLaunch(ctx); err != nil {
+		cfg, err := readDaemon()
+		if err != nil {
 			return err
 		}
-		_, err := command(ctx, "", "systemctl", "start", "docker")
+		root := dockerDefaultRoot
+		if configured, ok := cfg["data-root"].(string); ok {
+			root = configured
+		}
+		if err := e.checkEngineLaunch(ctx, root); err != nil {
+			return err
+		}
+		_, err = command(ctx, "", "systemctl", "start", "docker")
 		return err
 	}
 	st := e.Check(ctx)
@@ -886,7 +898,7 @@ func validateCompose(config map[string]any, protectedRoots ...string) error {
 			return errors.New("Invalid service")
 		}
 		labels, _ := s["labels"].(map[string]any)
-		for _, reserved := range []string{projectLabel, restoredLabel} {
+		for _, reserved := range []string{projectLabel, restoredLabel, storageLabel} {
 			if _, found := labels[reserved]; found {
 				return fmt.Errorf(msgReservedLabel, reserved)
 			}
