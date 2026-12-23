@@ -11,6 +11,7 @@ import {
   Connections,
   ReusePicker,
   validSelection,
+  sameBindings,
   type Binding,
   type Discovery,
 } from "./compose-reuse";
@@ -252,8 +253,11 @@ function Editor({
       () => (name && new URLSearchParams(location.search).get("job")) || "",
     );
   useEffect(() => {
-    if (choosing || plan || error) review.current?.focus();
-  }, [choosing, plan, error]);
+    if (choosing || plan) review.current?.focus();
+  }, [choosing, plan]);
+  useEffect(() => {
+    if (error) review.current?.focus();
+  }, [error]);
   const op = useRef(""),
     allow = useRef(false);
   const parsed = useMemo(() => {
@@ -268,7 +272,7 @@ function Editor({
     draft.source !== baseline.source ||
     draft.env !== baseline.env ||
     draft.directory !== baseline.directory ||
-    JSON.stringify(selection) !== JSON.stringify(baseline.reuse ?? []);
+    !sameBindings(selection, baseline.reuse ?? []);
   const blocker = useBlocker(() => dirty && !allow.current);
   useEffect(() => {
     if (!dirty) return;
@@ -402,7 +406,7 @@ function Editor({
             (current.source === draft.source &&
               current.env === draft.env &&
               current.directory === draft.directory &&
-              JSON.stringify(current.reuse ?? []) === JSON.stringify(selection))
+              sameBindings(current.reuse ?? [], selection))
           ) {
             setDiscovery(undefined);
             setDraft(current);

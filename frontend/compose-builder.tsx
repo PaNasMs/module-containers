@@ -181,7 +181,16 @@ export function Builder({
     base = ["services", name];
   function set(path: Path, value: unknown, original = text) {
     try {
-      const result = patchCompose(original, path, value);
+      let result = patchCompose(original, path, value);
+      // Removing an override can expose a non-default policy from a YAML merge.
+      if (
+        path.length === 3 &&
+        path[2] === "restart" &&
+        value === undefined &&
+        parseCompose(result).model.services[name]?.restart !== undefined
+      ) {
+        result = patchCompose(original, path, "no");
+      }
       change(result);
       report("");
       return true;

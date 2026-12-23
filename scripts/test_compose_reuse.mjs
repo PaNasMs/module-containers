@@ -91,7 +91,39 @@ try {
             networks: [],
           },
         });
-      if (endpoint === "jobs") return route.fulfill({ json: [] });
+      if (endpoint === "jobs")
+        return route.fulfill({
+          json: actions.length
+            ? [
+                {
+                  id: "queued",
+                  action: "project.apply",
+                  target: actions[0].target,
+                  status: "failed",
+                  error: "Test launch failed",
+                },
+              ]
+            : [],
+        });
+      if (endpoint === "project")
+        return route.fulfill({
+          json: {
+            source: stack,
+            env: "",
+            directory: "",
+            revision: "saved-after-failure",
+            reuse: [
+              {
+                service: "db",
+                containerId: id,
+                host: binding.host,
+                network: "shared",
+                networkId: network,
+                clients: ["api"],
+              },
+            ],
+          },
+        });
       if (endpoint === "project/check") {
         const request = route.request().postDataJSON();
         checks.push(request);
@@ -189,14 +221,21 @@ try {
     );
     if (width >= 768) assert.ok(Math.abs(bounds[0] - bounds[2]) < 2);
     if (process.env.COMPOSE_SCREENSHOTS)
-      await page
-        .locator(".compose-editor")
-        .screenshot({
-          path: process.env.COMPOSE_SCREENSHOTS + "/form" + width + ".png",
-        });
+      await page.locator(".compose-editor").screenshot({
+        path: process.env.COMPOSE_SCREENSHOTS + "/form" + width + ".png",
+      });
     await button("YAML").press("Enter");
     const editor = page.locator(".cm-content");
     await expect(editor).toContainText("on-failure:5");
+    await editor.click();
+    await page.keyboard.press("Control+a");
+    await page.keyboard.insertText(
+      "x-defaults: &defaults {restart: always}\nservices:\n  app:\n    <<: *defaults\n    image: nginx\n    restart: unless-stopped\n",
+    );
+    await button(text.composeBuilder).press("Enter");
+    await policy.selectOption("");
+    await expect(policy).toHaveValue("no");
+    await button("YAML").press("Enter");
     await editor.click();
     await page.keyboard.press("Control+a");
     await page.keyboard.insertText(stack);
@@ -210,7 +249,9 @@ try {
     await button(t("reuse.plan")).click();
     await expect(page.getByText(/27017\/tcp in use/)).toBeVisible();
     const use = role("radio", t("reuse.use", binding));
-    await use.check();
+    await use.focus();
+    await use.press("Space");
+    await expect(use).toBeFocused();
     const client = role("checkbox", "api");
     await expect(client).toBeChecked();
     await client.uncheck();
@@ -218,11 +259,9 @@ try {
     await client.check();
     await geometry();
     if (process.env.COMPOSE_SCREENSHOTS)
-      await page
-        .locator(".compose-connections")
-        .screenshot({
-          path: process.env.COMPOSE_SCREENSHOTS + "/reuse" + width + ".png",
-        });
+      await page.locator(".compose-connections").screenshot({
+        path: process.env.COMPOSE_SCREENSHOTS + "/reuse" + width + ".png",
+      });
     await button(t("reuse.plan")).press("Enter");
     await expect(
       page.getByText(t("reuse.updated", { keys: "api.DB_URL" })),
@@ -252,6 +291,11 @@ try {
     assert.equal(actions[0].plan, "reviewed");
     assert.equal(actions[0].compose, stack);
     assert.equal(checks[0].discover, true);
+    await expect(
+      page.getByText("Test launch failed", { exact: true }).first(),
+    ).toBeVisible();
+    await button(text.composeCheck).click();
+    await expect.poll(() => checks.at(-1).revision).toBe("saved-after-failure");
     assert.deepEqual(errors, []);
     console.log(lang, width, theme, material, "passed");
     await page.close();

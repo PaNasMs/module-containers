@@ -11,6 +11,23 @@ export type Binding = {
   networkId: string;
   clients: string[];
 };
+export function sameBindings(left: Binding[], right: Binding[]) {
+  return (
+    left.length === right.length &&
+    left.every((b) =>
+      right.some(
+        (other) =>
+          other.service === b.service &&
+          other.containerId === b.containerId &&
+          other.host === b.host &&
+          other.networkId === b.networkId &&
+          other.network === b.network &&
+          other.clients.length === b.clients.length &&
+          b.clients.every((client) => other.clients.includes(client)),
+      ),
+    )
+  );
+}
 type Candidate = {
   containerId: string;
   host: string;

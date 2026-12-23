@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -214,10 +215,14 @@ func (e *Engine) checkContainerLaunch(ctx context.Context, id string) error {
 	if err := e.docker.Call(ctx, "GET", "/containers/"+id+"/json", nil, &c); err != nil {
 		return err
 	}
-	return e.checkBinds(ctx, c.Config.Labels, c.Mounts)
+	return e.checkStorageAndClients(ctx, c.Config.Labels, c.Mounts, true)
 }
 
 func (e *Engine) checkBinds(ctx context.Context, labels map[string]string, mounts []containerMount) error {
+	return e.checkStorageAndClients(ctx, labels, mounts, false)
+}
+
+func (e *Engine) checkStorageAndClients(ctx context.Context, labels map[string]string, mounts []containerMount, runningEngine bool) error {
 	var saved, prior storageSet
 	name := labels[composeProject]
 	if nameRE.MatchString(name) && labels[restoredLabel] != "true" {
@@ -228,6 +233,17 @@ func (e *Engine) checkBinds(ctx context.Context, labels map[string]string, mount
 		if err == nil {
 			if err = checkOwnership(name, w.ProjectID, []Container{{Labels: labels}}); err != nil {
 				return err
+			}
+			if runningEngine && len(w.Reuse) > 0 {
+				var relevant []reuseBinding
+				for _, binding := range w.Reuse {
+					if slices.Contains(binding.Clients, labels[composeService]) {
+						relevant = append(relevant, binding)
+					}
+				}
+				if err := e.checkReuse(ctx, name, relevant); err != nil {
+					return err
+				}
 			}
 			saved = w.Storage
 			if w.Previous != nil {

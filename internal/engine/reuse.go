@@ -269,7 +269,6 @@ func applyReuse(cfg map[string]any, bindings []reuseBinding, candidates map[stri
 			for _, key := range keys {
 				updated = append(updated, name+"."+key)
 			}
-
 		}
 		delete(services, b.Service)
 	}
@@ -343,21 +342,24 @@ func connectClient(svc map[string]any, b reuseBinding, netKey string, selected, 
 			updated = append(updated, k)
 		}
 	}
-	if !selected {
-		return nil, nil
-	}
 	attached, ok := svc["networks"].(map[string]any)
-	if !ok || svc["network_mode"] != nil || svc["container_name"] == b.Host {
-		return nil, conflict
-	}
-	for _, network := range attached {
+	for key, network := range attached {
+		if !selected && key != netKey {
+			continue
+		}
 		endpoint, _ := network.(map[string]any)
 		aliases, _ := endpoint["aliases"].([]any)
 		for _, alias := range aliases {
-			if alias == b.Host {
+			if strings.EqualFold(fmt.Sprint(alias), b.Host) {
 				return nil, conflict
 			}
 		}
+	}
+	if !selected {
+		return nil, nil
+	}
+	if !ok || svc["network_mode"] != nil || svc["container_name"] == b.Host {
+		return nil, conflict
 	}
 	if extra, _ := svc["extra_hosts"].(map[string]any); extra[b.Host] != nil {
 		return nil, conflict

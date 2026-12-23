@@ -116,9 +116,15 @@ host field or connection URI. Check commands, other connection settings,
 credentials and internal ports yourself. The NAS does not copy data or
 credentials from the external service.
 
-The NAS checks the container and network IDs again before launch. If either
-changes, review the connection in the editor. Stopping or removing the new
-project leaves the external container running.
+The NAS checks the container and network IDs before and after Compose starts
+the project. It checks them before a project restart or an individual client
+start or restart from the panel. These checks cover those moments only.
+Docker resolves names at runtime. Use application authentication to verify
+the peer. If a resource changes, review the connection in the editor.
+Stopping or removing the new project leaves the external container running.
+
+A project with a saved or previous external connection requires Containers
+0.2.9 or later. Older versions cannot open this workspace format.
 
 In the builder, select a restart policy or leave Docker's default. **On failure**
 accepts a retry limit. An empty field or zero allows unlimited retries.

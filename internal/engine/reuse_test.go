@@ -83,7 +83,7 @@ func TestReuseConfiguration(t *testing.T) {
 	network := Network{ID: strings.Repeat("f", 64), Name: "shared", Driver: "bridge"}
 	target := reuseCandidate{ContainerID: "external", Host: "db-nas", Networks: []Network{network}, Healthy: true}
 	b := reuseBinding{Service: "db", Host: target.Host, ContainerID: target.ContainerID, Clients: []string{"api"}, Network: network.Name, NetworkID: network.ID}
-	for _, tc := range []string{"ok", "stale", "network", "none", "other", "unknown", "self", "all", "links", "health", "done", "name", "unselected", "duplicate"} {
+	for _, tc := range []string{"ok", "stale", "network", "none", "other", "unknown", "self", "all", "links", "health", "done", "name", "unselected", "duplicate", "alias"} {
 		t.Run(tc, func(t *testing.T) {
 			binding, c := b, target
 			env := map[string]any{"DB_HOST": "db", "MONGO_URL": "mongodb://db:pw@db:27017/db?authSource=db", "OTHER": "http://db.example/db", "PASSWORD": "db", "USER": "db"}
@@ -117,6 +117,9 @@ func TestReuseConfiguration(t *testing.T) {
 				api["container_name"] = b.Host
 			case "unselected":
 				api["network_mode"] = "none"
+			case "alias":
+				cfg["networks"].(map[string]any)["shared"] = map[string]any{"name": "shared", "external": true}
+				services["helper"].(map[string]any)["networks"] = map[string]any{"shared": map[string]any{"aliases": []any{"db-nas"}}}
 			case "duplicate":
 				binding.Clients = []string{"api", "api"}
 			}
@@ -216,6 +219,9 @@ func TestInstalledReuse(t *testing.T) {
 		t.Fatal("saved source or binding missing", err)
 	}
 	run("stop", "-t", "1", id)
+	if err = e.checkContainerLaunch(ctx, client); err == nil || err.Error() != fmt.Sprintf(msgReuseGone, "db") {
+		t.Fatal("individual client skipped dependency check", err)
+	}
 	if err = e.lifecycle(ctx, Action{Target: name, Revision: rev, Action: "project.restart"}); err == nil || err.Error() != fmt.Sprintf(msgReuseGone, "db") {
 		t.Fatal("did not reject stopped external service", err)
 	}
@@ -225,5 +231,37 @@ func TestInstalledReuse(t *testing.T) {
 	}
 	if run("inspect", "--format", "{{.State.Running}}", id) != "true" {
 		t.Fatal("project removal touched the external container")
+	}
+}
+
+func TestReuseWorkspaceFormat(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workspace.json")
+	binding := reuseBinding{Host: "nas-db", Service: "db", Clients: []string{"api"}}
+	for _, phase := range []string{"active", "previous", "plain"} {
+		w := savedWorkspace{projectDraft: projectDraft{Compose: "services: {}"}}
+		if phase == "active" {
+			w.Reuse = []reuseBinding{binding}
+		}
+		if phase == "previous" {
+			w.Previous = &workspaceRevision{projectDraft: projectDraft{Reuse: []reuseBinding{binding}}}
+		}
+		if err := saveWorkspace(path, w); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var old struct {
+			Compose string `json:"compose"`
+		}
+		if (json.Unmarshal(data, &old) == nil) != (phase == "plain") {
+			t.Fatalf("incorrect legacy access for %s", phase)
+		}
+		current, _, err := readProject(dir)
+		if err != nil || fingerprint(current) != fingerprint(w) {
+			t.Fatal(phase, err, current)
+		}
 	}
 }

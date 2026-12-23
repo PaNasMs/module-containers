@@ -69,11 +69,48 @@ type projectPlan struct {
 
 func fingerprint(v any) string { b, _ := json.Marshal(v); return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
+// Older engines expect a string here and must reject a workspace whose
+// resolved model depends on bindings they cannot enforce or round-trip.
+type boundSource struct {
+	Version int            `json:"version"`
+	YAML    string         `json:"yaml"`
+	Reuse   []reuseBinding `json:"reuse,omitempty"`
+}
+type workspaceFile struct {
+	savedWorkspace
+	Compose json.RawMessage `json:"compose"`
+}
+
+func saveWorkspace(path string, w savedWorkspace) error {
+	if len(w.Reuse) == 0 && (w.Previous == nil || len(w.Previous.Reuse) == 0) {
+		return atomic(path, w)
+	}
+	data, err := json.Marshal(boundSource{Version: 2, YAML: w.Compose, Reuse: w.Reuse})
+	if err != nil {
+		return err
+	}
+	w.Reuse = nil
+	return atomic(path, workspaceFile{w, data})
+}
+
 func readProject(dir string) (savedWorkspace, string, error) {
 	var w savedWorkspace
 	data, err := os.ReadFile(filepath.Join(dir, "workspace.json"))
 	if err == nil {
-		err = json.Unmarshal(data, &w)
+		var file workspaceFile
+		if err = json.Unmarshal(data, &file); err != nil {
+			return w, "", err
+		}
+		w = file.savedWorkspace
+		if len(file.Compose) > 0 && file.Compose[0] == '{' {
+			var src boundSource
+			if json.Unmarshal(file.Compose, &src) != nil || src.Version != 2 || src.YAML == "" || len(src.Reuse) == 0 && (w.Previous == nil || len(w.Previous.Reuse) == 0) {
+				return w, "", errors.New(msgProjectUnreadable)
+			}
+			w.Compose, w.Reuse = src.YAML, src.Reuse
+		} else if len(file.Compose) > 0 {
+			err = json.Unmarshal(file.Compose, &w.Compose)
+		}
 		if err == nil && w.ProjectID == "" && !w.Form {
 			replaceDollars(w.Config, "$$", "$")
 		}
@@ -498,15 +535,18 @@ func (e *Engine) launchWorkspace(ctx context.Context, name string, w savedWorksp
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	if err := atomic(path, w); err != nil {
+	if err := saveWorkspace(path, w); err != nil {
 		return err
 	}
 	if err := e.compose(ctx, name, "up", "-d", "--wait", "--wait-timeout", "120"); err != nil {
 		return err
 	}
+	if err = e.checkReuse(ctx, name, w.Reuse); err != nil {
+		return err
+	}
 	w.Pending = false
 	w.CreationID = ""
-	if err := atomic(path, w); err != nil {
+	if err := saveWorkspace(path, w); err != nil {
 		return err
 	}
 	// The committed workspace supersedes any legacy marker, even if cleanup fails.
