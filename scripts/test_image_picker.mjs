@@ -33,7 +33,11 @@ try {
     ["uk", "light", 768, "refused"],
     ["en", "light", 1440, "unknown-job"],
     ["ru", "light", 390, "expired-job"],
+    ["ru", "dark", 1024, "mongo"],
+    ["uk", "light", 320, "config-retry"],
   ]) {
+    const input = scenario === "mongo" ? "mongodb/mongodb-community-server:latest" : privateURL;
+    const reference = scenario === "mongo" ? "docker.io/" + input : privateReference;
     const t = JSON.parse(await readFile(new URL(`../frontend/locales/${lang}.json`, import.meta.url), "utf8"));
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     const pulls = [];
@@ -79,14 +83,16 @@ try {
         resolutions.push(image);
         if ([hubURL, "nginx:latest"].includes(image))
           return route.fulfill({ json: { reference: hubReference, id: localID, platformCheck } });
-        assert.ok([privateURL, privateReference].includes(image));
+        assert.ok([input, reference].includes(image));
         return route.fulfill({
-          json: { reference: privateReference, ...(downloaded ? { id: remoteID, platformCheck } : {}) },
+          json: { reference, ...(downloaded ? { id: remoteID, platformCheck } : {}) },
         });
       }
       if (endpoint === "images/config") {
         assert.match(image, /^sha256:[ab]{64}$/);
         configReads.push(image);
+        if (scenario === "config-retry" && configReads.length === 1)
+          return route.fulfill({ status: 503, json: {error: "Settings unavailable"} });
         return route.fulfill({
           json: { id: image, platformCheck, ports: [], environment: {}, volumes: [], addresses: [] },
         });
@@ -98,7 +104,7 @@ try {
         if (!jobsAvailable) return route.fulfill({ status: 503, json: { error: "Polling unavailable" } });
         if (!downloadsAccepted || (scenario === "expired-job" && downloadsAccepted === 1)) return route.fulfill({ status: 404, json: { error: "Operation not found" } });
         return route.fulfill({ json: {
-          id, action: "image.pull", target: privateReference, status,
+          id, action: "image.pull", target: reference, status,
           ...(status === "failed" ? { error: "Registry temporarily unavailable" } : {}),
         } });
       }
@@ -110,8 +116,8 @@ try {
           return route.fulfill({ status: 202, json: { id: body.id } });
         }
         assert.equal(body.action, "image.pull");
-        assert.equal(body.image, privateReference);
-        assert.equal(body.target, privateReference);
+        assert.equal(body.image, reference);
+        assert.equal(body.target, reference);
         assert.equal(body.ifMissing, true);
         assert.match(body.id, /^[a-f0-9]{32}$/);
         pulls.push(body);
@@ -133,7 +139,10 @@ try {
     const image = dialog.getByRole("textbox", { name: t.image, exact: true });
     const name = dialog.getByRole("textbox", { name: t.name, exact: true });
     await name.fill("fixture-container");
-    await expect(button(t.apply)).toBeDisabled();
+    const primary = dialog.locator(".modal-footer .button.primary");
+    await expect(primary).toHaveText(t.imageCheck);
+    await expect(primary).toBeDisabled();
+    await expect(button(t.apply)).toHaveCount(0);
 
     if (scenario === "offline-local") {
       await image.fill("ngi");
@@ -147,7 +156,7 @@ try {
       await dialog.getByRole("button", { name: /nginx/ }).press("Enter");
       assert.equal(term, "ngi");
       await expect(image).toHaveValue("nginx:latest");
-      for (const invalid of ["https://user:fixture@registry.example.org/web", privateURL + "?key=fixture"]) {
+      for (const invalid of ["https://user:fixture@registry.example.org/web", input + "?key=fixture"]) {
         await image.fill(invalid);
         await image.press("Enter");
         await expect(dialog.getByText(t.imagePrivateAddress)).toBeVisible();
@@ -159,29 +168,34 @@ try {
       await expect.poll(() => resolutions).toEqual([hubURL]);
       await expect(dialog.getByText(hubReference, { exact: true })).toBeVisible();
     } else {
-      await image.fill(privateURL);
+      await image.fill(input);
       assert.equal(pulls.length, 0);
       await button(t.imageCheck).press("Enter");
-      await expect(dialog.getByText(t.imageNeedsDownload.replace("{{image}}", privateReference))).toBeVisible();
+      await expect(dialog.getByText(t.imageNeedsDownload.replace("{{image}}", reference))).toBeVisible();
       assert.equal(pulls.length, 0, "checking a reference must not download it");
-      await button(t.imageDownload).press("Enter");
-      if (scenario === "lost-reply") {
+      await expect(primary).toHaveText(t.imageDownload);
+      await expect(button(t.imageDownload)).toHaveCount(1);
+      await primary.press("Enter");
+      if (scenario === "mongo" || scenario === "config-retry") {
+        await expect(primary).toHaveText(t.imageDownloadBusy);
+        await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", reference))).toBeVisible();
+      } else if (scenario === "lost-reply") {
         await expect(dialog.getByText(t.imageDownloadUnknown)).toBeVisible();
-        await expect(image).toHaveValue(privateURL);
+        await expect(image).toHaveValue(input);
         await expect(name).toHaveValue("fixture-container");
         await expect(button(t.imageRetryDownload)).toHaveCount(0);
         jobsAvailable = true;
-        await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", privateReference))).toBeVisible();
+        await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", reference))).toBeVisible();
       } else if (scenario === "expired-job") {
         await expect(button(t.imageChooseDifferent)).toBeVisible();
         await button(t.imageChooseDifferent).press("Enter");
-        await image.fill(privateURL);
+        await image.fill(input);
         await image.press("Enter");
         await button(t.imageDownload).press("Enter");
         await expect.poll(() => downloadsAccepted).toBe(2);
         assert.notEqual(pulls[0].id, pulls[1].id);
       } else if (scenario === "refused") {
-        await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", privateReference))).toBeVisible();
+        await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", reference))).toBeVisible();
         status = "failed";
         await expect(dialog.getByText("Registry temporarily unavailable")).toBeVisible();
         await expect(name).toHaveValue("fixture-container");
@@ -195,20 +209,35 @@ try {
         await expect.poll(() => downloadsAccepted).toBe(1);
         assert.equal(pulls[0].id, pulls[1].id, "retry after an unknown reply preserves the request ID");
       }
-      await expect(button(t.apply)).toBeDisabled();
+      await expect(primary).toBeDisabled();
+      await expect(button(t.imageCreate)).toHaveCount(0);
       downloaded = true;
       status = "succeeded";
     }
 
-    await expect(button(t.apply)).toBeEnabled();
+    if (scenario === "config-retry") {
+      await expect(primary).toHaveText(t.retry);
+      await expect(button(t.retry)).toHaveCount(1);
+      await primary.press("Enter");
+    }
+    await expect(primary).toHaveText(t.imageCreate);
+    await expect(primary).toBeEnabled();
+    assert.equal(creates.length, 0);
+    if (scenario === "mongo") {
+      await expect(dialog.getByRole("heading", { name: t.ports, exact: true })).toBeFocused();
+      await name.fill("");
+      await expect(primary).toBeDisabled();
+      await expect(dialog.getByText(t["server.nameRule"])).toBeVisible();
+      await name.fill("fixture-container");
+    }
     await expect(name).toHaveValue("fixture-container");
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await button(t.apply).press("Enter");
+    await primary.press("Enter");
     await expect.poll(() => creates.length).toBe(1);
     const isLocal = ["offline-local", "hub"].includes(scenario);
-    assert.deepEqual(configReads, [isLocal ? localID : remoteID]);
+    assert.deepEqual(configReads, scenario === "config-retry" ? [remoteID, remoteID] : [isLocal ? localID : remoteID]);
     assert.equal(creates[0].image, isLocal ? localID : remoteID);
-    assert.equal(pulls.length, isLocal ? 0 : scenario === "lost-reply" ? 1 : 2);
+    assert.equal(pulls.length, isLocal ? 0 : ["lost-reply", "mongo", "config-retry"].includes(scenario) ? 1 : 2);
     assert.deepEqual(errors, []);
     console.log(`PASS ${lang}/${theme}/${width} ${scenario}`);
     await page.close();
