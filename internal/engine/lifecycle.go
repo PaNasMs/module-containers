@@ -70,6 +70,9 @@ func (e *Engine) lifecycle(ctx context.Context, a Action) error {
 		return err
 	}
 	if a.Action == "project.restart" {
+		if err = e.checkReuse(ctx, a.Target, w.Reuse); err != nil {
+			return err
+		}
 		for _, c := range containers {
 			if c.Labels[composeProject] == a.Target && !oneOff(c) {
 				if err = e.checkContainerLaunch(ctx, c.ID); err != nil {
