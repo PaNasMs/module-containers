@@ -7,7 +7,7 @@ sources, pulls images, creates containers from forms and manages images, network
 volumes and the Docker data directory. Project website:
 <https://panasms.github.io/>.
 
-The module is a preview. The current version is 0.2.7. It requires PaNasMs core
+The module is a preview. The current version is 0.2.9. It requires PaNasMs core
 `>=0.2.27,<0.3.0` and module API 1, and is published for ARM64 and AMD64.
 
 ## Install
@@ -94,6 +94,40 @@ Replacing or removing credentials cancels the module's outstanding requests
 for that registry. Previously downloaded images remain available. Revoke a
 token at the registry to disable all copies. A host reinstall may require you
 to enter credentials again.
+
+## Reusing a running service
+
+In a new Compose project, choose **Check configuration**. The NAS compares
+resolved image repositories with running containers before it checks for
+occupied ports. It also recognizes the Docker Hub images `mongo` and
+`mongodb/mongodb-community-server` as MongoDB alternatives. A different tag
+can mean a different version. Compare the versions and configuration first.
+
+Keep **Create a new container** or choose a running container and its network.
+Select which services should join that network. All members of a shared
+network can communicate. Use a user-defined bridge network. A project with
+only one service links to the existing container instead.
+
+Review the deployment plan. The project keeps the original YAML and applies
+the connection to the resolved configuration. It skips the external service
+and removes its startup dependency from the selected clients. The plan lists
+environment keys where the NAS replaced the service hostname in a recognized
+host field or connection URI. Check commands, other connection settings,
+credentials and internal ports yourself. The NAS does not copy data or
+credentials from the external service.
+
+The NAS checks the container and network IDs before and after Compose starts
+the project. It checks them before a project restart or an individual client
+start or restart from the panel. These checks cover those moments only.
+Docker resolves names at runtime. Use application authentication to verify
+the peer. If a resource changes, review the connection in the editor.
+Stopping or removing the new project leaves the external container running.
+
+A project with a saved or previous external connection requires Containers
+0.2.9 or later. Older versions cannot open this workspace format.
+
+In the builder, select a restart policy or leave Docker's default. **On failure**
+accepts a retry limit. An empty field or zero allows unlimited retries.
 
 ## Updating and restoring a Compose project
 
@@ -282,6 +316,12 @@ To test deployment on a disposable Docker host, first make sure a compatible
 `PANASMS_COMPOSE_ROLLBACK_QA=1 go test -run TestInstalledWorkspaceRollback ./internal/engine`.
 The test creates a temporary project with networking disabled, checks its
 environment after deployment, update and rollback, then takes it down.
+
+To test reuse, run
+`PANASMS_COMPOSE_REUSE_QA=1 go test -run TestInstalledReuse ./internal/engine`
+on a disposable Docker host with `alpine:latest`. The client connects over
+a temporary internal bridge. The test checks that project removal leaves
+the external container running, then cleans up the test resources.
 
 ## Release
 

@@ -7,11 +7,20 @@ import { request } from "@panasms/client";
 import { translator } from "@panasms/i18n";
 import { mdiArrowLeft, mdiFolderOpenOutline, mdiPlay, mdiCheck } from "@mdi/js";
 import { Modal } from "./container-dialog";
+import {
+  Connections,
+  ReusePicker,
+  validSelection,
+  sameBindings,
+  type Binding,
+  type Discovery,
+} from "./compose-reuse";
 import { Builder, HostPath } from "./compose-builder";
 import { ComposeCode } from "./compose-code";
 import { parseCompose } from "./compose-model";
 const tr = translator("containers");
 type Draft = {
+  reuse?: Binding[] | null;
   previous?: boolean;
   pending?: boolean;
   source: string;
@@ -19,27 +28,57 @@ type Draft = {
   directory: string;
   revision: string;
 };
-type BackupScope = {projectId?: string; containerIds?: string[]};
-type ApplicationPlan = {name:string; sources: {kind:string; path:string; application?: {service?: {projectId:string}}}[]};
+type BackupScope = { projectId?: string; containerIds?: string[] };
+type ApplicationPlan = {
+  name: string;
+  sources: {
+    kind: string;
+    path: string;
+    application?: { service?: { projectId: string } };
+  }[];
+};
 
-export function BackupImpact({plan}:{plan: BackupScope}) {
+export function BackupImpact({ plan }: { plan: BackupScope }) {
   const relevant = !!plan.projectId || !!plan.containerIds?.length;
   const plans = useQuery({
-    queryKey: ["containers","backup-impact",plan.projectId,plan.containerIds],
-    enabled: relevant, retry: false, gcTime: 0,
+    queryKey: [
+      "containers",
+      "backup-impact",
+      plan.projectId,
+      plan.containerIds,
+    ],
+    enabled: relevant,
+    retry: false,
+    gcTime: 0,
     queryFn: async () => {
-      const result = await request<{plans: ApplicationPlan[]}>("module-api/backup/state","GET");
-      return (result.plans ?? []).filter(p=>p.sources.some(s=>s.kind==="container" &&
-        (plan.containerIds?.includes(s.path) || (plan.projectId && s.application?.service?.projectId === plan.projectId)))).map(p=>p.name);
+      const result = await request<{ plans: ApplicationPlan[] }>(
+        "module-api/backup/state",
+        "GET",
+      );
+      return (result.plans ?? [])
+        .filter((p) =>
+          p.sources.some(
+            (s) =>
+              s.kind === "container" &&
+              (plan.containerIds?.includes(s.path) ||
+                (plan.projectId &&
+                  s.application?.service?.projectId === plan.projectId)),
+          ),
+        )
+        .map((p) => p.name);
     },
   });
   if (!relevant) return null;
   if (plans.isError) return <Notice>{tr("plansUnknown")}</Notice>;
   if (plans.isPending) return <p role="status">{tr("loading")}</p>;
-  return plans.data.length ? <Notice>{tr("plansAffected",{names: plans.data.join(", ")})}</Notice> : null;
+  return plans.data.length ? (
+    <Notice>{tr("plansAffected", { names: plans.data.join(", ") })}</Notice>
+  ) : null;
 }
 
 type Plan = BackupScope & {
+  reuse?: Binding[];
+  updated?: string[];
   rollback: boolean;
   images: { reference: string; status: string; id?: string }[];
   token: string;
@@ -61,9 +100,11 @@ const api = <T,>(path: string, body?: unknown) =>
   request<T>("module-api/containers/" + path, body ? "POST" : "GET", body);
 export function ComposeEditor({
   name,
+  images,
   ready,
 }: {
   name?: string;
+  images: string[];
   ready: boolean;
 }) {
   const q = useQuery({
@@ -78,7 +119,12 @@ export function ComposeEditor({
     return <p role="status">{tr("loading")}</p>;
   if (name && q.error) return <Notice error>{q.error.message}</Notice>;
   return (
-    <Editor name={name} original={name ? q.data! : initial} ready={ready} />
+    <Editor
+      images={images}
+      name={name}
+      original={name ? q.data! : initial}
+      ready={ready}
+    />
   );
 }
 type FileEntry = {
@@ -177,10 +223,12 @@ function ImportFile({
 }
 function Editor({
   name,
+  images,
   original,
   ready,
 }: {
   name?: string;
+  images: string[];
   original: Draft;
   ready: boolean;
 }) {
@@ -193,12 +241,23 @@ function Editor({
     [target, setTarget] = useState(name ?? ""),
     [mode, setMode] = useState(name ? "yaml" : "form"),
     [importing, setImport] = useState(false);
+  const [discovery, setDiscovery] = useState<Discovery>();
+  const [choosing, setChoosing] = useState(false);
+  const selection = draft.reuse ?? [];
+  const beforeChoice = useRef<Binding[]>([]);
+  const review = useRef<HTMLDivElement>(null);
   const [plan, setPlan] = useState<Plan>(),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [job, setJob] = useState(
       () => (name && new URLSearchParams(location.search).get("job")) || "",
     );
+  useEffect(() => {
+    if (choosing || plan) review.current?.focus();
+  }, [choosing, plan]);
+  useEffect(() => {
+    if (error) review.current?.focus();
+  }, [error]);
   const op = useRef(""),
     allow = useRef(false);
   const parsed = useMemo(() => {
@@ -212,7 +271,8 @@ function Editor({
     target !== (name ?? "") ||
     draft.source !== baseline.source ||
     draft.env !== baseline.env ||
-    draft.directory !== baseline.directory;
+    draft.directory !== baseline.directory ||
+    !sameBindings(selection, baseline.reuse ?? []);
   const blocker = useBlocker(() => dirty && !allow.current);
   useEffect(() => {
     if (!dirty) return;
@@ -224,6 +284,8 @@ function Editor({
     return () => window.removeEventListener("beforeunload", leave);
   }, [dirty]);
   function reset() {
+    setDiscovery(undefined);
+    setChoosing(false);
     setPlan(undefined);
     setError("");
     op.current = "";
@@ -236,21 +298,30 @@ function Editor({
     action: "project.apply",
     target,
     compose: draft.source,
+    reuse: selection,
     env: draft.env,
     directory: draft.directory,
     revision: draft.revision,
   };
   async function check(rollback = false) {
     setBusy(true);
-    reset();
+    setError("");
+    op.current = "";
     try {
-      setPlan(
-        await api<Plan>("project/check", {
-          ...body,
-          rollback,
-          refreshImages: !rollback && refreshImages,
-        }),
-      );
+      const result = await api<Plan | Discovery>("project/check", {
+        ...body,
+        discover: !rollback && !choosing && (!name || !!selection.length),
+        rollback,
+        refreshImages: !rollback && refreshImages,
+      });
+      if ("clients" in result) {
+        beforeChoice.current = selection;
+        setDiscovery(result);
+        setChoosing(true);
+      } else {
+        setPlan(result);
+        setChoosing(false);
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -334,8 +405,10 @@ function Editor({
             plan?.rollback ||
             (current.source === draft.source &&
               current.env === draft.env &&
-              current.directory === draft.directory)
+              current.directory === draft.directory &&
+              sameBindings(current.reuse ?? [], selection))
           ) {
+            setDiscovery(undefined);
             setDraft(current);
             setBaseline(current);
             setRefresh(false);
@@ -382,6 +455,19 @@ function Editor({
       {draft.pending && !plan?.rollback && (
         <Notice error>{tr("pendingLaunch")}</Notice>
       )}
+      {!choosing && !plan && !!selection.length && (
+        <>
+          <Connections bindings={selection} />
+          <div>
+            <Button
+              disabled={busy || !!job}
+              onClick={() => edit({ reuse: [] })}
+            >
+              {tr("reuse.clear")}
+            </Button>
+          </div>
+        </>
+      )}
       <fieldset
         disabled={busy || !!job || !!plan?.rollback}
         className="compose-fields"
@@ -423,7 +509,10 @@ function Editor({
           </div>
           <Button
             title={tr("composeImport")}
-            onClick={() => setImport(!importing)}
+            onClick={() => {
+              reset();
+              setImport(!importing);
+            }}
           >
             <Icon path={mdiFolderOpenOutline} />
           </Button>
@@ -432,7 +521,7 @@ function Editor({
           <ImportFile
             close={() => setImport(false)}
             accept={(source, env, directory) => {
-              edit({ source, env, directory });
+              edit({ source, env, directory, reuse: [] });
               if (!target)
                 setTarget(
                   directory
@@ -447,6 +536,7 @@ function Editor({
           />
         ) : mode === "form" && parsed.doc ? (
           <Builder
+            images={images}
             text={draft.source}
             parsed={parsed.doc}
             change={(source) => edit({ source })}
@@ -496,39 +586,54 @@ function Editor({
           </label>
         )}
       </fieldset>
-      {error && <Notice error>{error}</Notice>}
-      {plan && (
-        <section className="compose-plan">
-          <BackupImpact plan={plan}/>
-          <h3>{tr(plan.rollback ? "rollbackPlan" : "composePlan")}</h3>
-          <p>
-            {tr(
-              plan.rollback
-                ? "rollbackHint"
-                : refreshImages
-                  ? "refreshHint"
-                  : "composeLocalOnly",
-            )}
-          </p>
-          <ul>
-            {plan.images.map((i) => (
-              <li key={i.reference}>
-                <strong>{i.reference}</strong> ·{" "}
-                {tr("composeImage." + i.status)}
-              </li>
-            ))}
-          </ul>
-          {plan.services.map((s) => (
-            <div key={s.name}>
-              <strong>{s.name}</strong> · {tr("plan." + s.change)}{" "}
-              <span>{s.image}</span>
-              {[...(s.ports ?? []), ...(s.mounts ?? [])].map((v, i) => (
-                <small key={i}>{v}</small>
+      <div ref={review} tabIndex={-1} hidden={!choosing && !plan && !error}>
+        {choosing && discovery && (
+          <fieldset className="compose-fields" disabled={busy || !!job}>
+            <ReusePicker
+              info={discovery}
+              selection={selection}
+              change={(reuse) => {
+                setError("");
+                setDraft((d) => ({ ...d, reuse }));
+              }}
+            />
+          </fieldset>
+        )}
+        {error && <Notice error>{error}</Notice>}
+        {plan && (
+          <section className="compose-plan">
+            <BackupImpact plan={plan} />
+            <Connections bindings={plan.reuse ?? []} updated={plan.updated} />
+            <h3>{tr(plan.rollback ? "rollbackPlan" : "composePlan")}</h3>
+            <p>
+              {tr(
+                plan.rollback
+                  ? "rollbackHint"
+                  : refreshImages
+                    ? "refreshHint"
+                    : "composeLocalOnly",
+              )}
+            </p>
+            <ul>
+              {plan.images.map((i) => (
+                <li key={i.reference}>
+                  <strong>{i.reference}</strong> ·{" "}
+                  {tr("composeImage." + i.status)}
+                </li>
               ))}
-            </div>
-          ))}
-        </section>
-      )}
+            </ul>
+            {plan.services.map((s) => (
+              <div key={s.name}>
+                <strong>{s.name}</strong> · {tr("plan." + s.change)}{" "}
+                <span>{s.image}</span>
+                {[...(s.ports ?? []), ...(s.mounts ?? [])].map((v, i) => (
+                  <small key={i}>{v}</small>
+                ))}
+              </div>
+            ))}
+          </section>
+        )}
+      </div>
       <div className="compose-line">
         {job ? (
           <p role="status">
@@ -542,7 +647,30 @@ function Editor({
           </p>
         ) : (
           <>
+            {discovery && plan && (
+              <Button
+                disabled={busy}
+                onClick={() => {
+                  beforeChoice.current = selection;
+                  setPlan(undefined);
+                  setError("");
+                  setChoosing(true);
+                  op.current = "";
+                }}
+              >
+                {tr("reuse.change")}
+              </Button>
+            )}
+            {choosing && (
+              <Button
+                disabled={busy}
+                onClick={() => edit({ reuse: beforeChoice.current })}
+              >
+                {tr("cancel")}
+              </Button>
+            )}
             {!plan &&
+              !choosing &&
               draft.previous &&
               !dirty &&
               !importing &&
@@ -562,11 +690,25 @@ function Editor({
             {!plan ? (
               <Button
                 className="primary"
-                disabled={!ready || busy || !target || !parsed.doc || importing}
+                disabled={
+                  !ready ||
+                  busy ||
+                  !target ||
+                  !parsed.doc ||
+                  importing ||
+                  !!(
+                    choosing &&
+                    discovery &&
+                    (!validSelection(discovery, selection) ||
+                      selection.some((b) => !b.clients.length))
+                  )
+                }
                 onClick={() => void check()}
               >
                 <Icon path={mdiCheck} />
-                {tr(busy ? "checking" : "composeCheck")}
+                {tr(
+                  busy ? "checking" : choosing ? "reuse.plan" : "composeCheck",
+                )}
               </Button>
             ) : (
               <Button

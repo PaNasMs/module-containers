@@ -336,21 +336,83 @@
     font-size: 0.875rem;
   }
 }
-.compose-editor {display:grid;gap:var(--space-4);padding:var(--space-4);min-width:0}
-.compose-editor h2,.compose-editor h3{margin:0}
-.compose-editor label,.compose-fields,.compose-builder fieldset,.compose-editor details[open]{display:grid;gap:var(--space-2);min-width:0}
-.compose-editor .compose-fields[hidden]{display:none}
-.compose-editor .compose-refresh{display:flex;align-items:center}
-.compose-editor .compose-refresh input{flex-shrink:0}
-.compose-plan{overflow-wrap:anywhere;min-width:0}
-.compose-fields{margin:0;padding:0;border:0;gap:var(--space-4)}
-.compose-builder fieldset,.compose-plan{padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md)}
-.compose-editor summary{cursor:pointer;padding-block:var(--space-2)}
-.compose-add-name,.compose-host-path{display:grid;min-width:0;gap:var(--space-2);flex:1 1 12rem}
-.compose-add-name input,.compose-host-path input{flex:1 1 6rem;width:0}
-.compose-line,.compose-choices{display:flex;align-items:end;flex-wrap:wrap;gap:var(--space-2)}
-.compose-line>label{flex:1 1 8rem}.compose-line>label:has(input[type=checkbox]),.compose-choices label{display:flex;align-items:center;gap:var(--space-1)}
-.compose-editor input,.compose-editor select,.compose-editor textarea{max-width:100%;min-width:0}
+.compose-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.compose-editor h2, .compose-editor h3 { margin: 0; }
+.compose-editor label, .compose-fields, .compose-builder, .compose-builder fieldset,
+.compose-editor details[open], .compose-add-name, .compose-host-path {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--space-2);
+  min-width: 0;
+  margin: 0;
+}
+.compose-editor .compose-fields[hidden] { display: none; }
+.compose-fields, .compose-builder { padding: 0; border: 0; gap: var(--space-4); }
+.compose-editor .compose-refresh, .compose-editor label:has(input[type=checkbox]) {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-lg);
+}
+.compose-editor input[type=checkbox] { flex-shrink: 0; }
+.compose-editor legend { max-width: 100%; padding-inline: var(--space-1); }
+.compose-plan, .compose-builder fieldset {
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+.compose-builder fieldset > .button { justify-self: start; }
+.compose-editor details { margin: 0; font-size: inherit; color: inherit; }
+.compose-editor summary { cursor: pointer; margin: 0; padding-block: var(--space-3); }
+.compose-line, .compose-choices, .compose-current {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.compose-line > label, .compose-current > label { flex: 1 1 8rem; }
+.compose-current, .compose-builder .compose-line:has(>label):has(>.button) { align-items: end; flex-wrap: nowrap; }
+.compose-builder .compose-line:has(>label) { align-items: end; }
+.compose-editor :is(input:not([type=checkbox], [type=radio]), select, textarea) { width: 100%; min-width: 0; }
+.compose-editor .button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.compose-editor .icon-only { flex-shrink: 0; }
+.compose-editor :is(.compose-add-name, .compose-host-path) input { flex: 1; width: 0; }
+.compose-editor :is(.compose-add-name, .compose-host-path) .compose-line { flex-wrap: nowrap; }
+.compose-services, .compose-mapping, .compose-restart {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+  grid-template-columns: minmax(0, 1fr);
+}
+.compose-mapping { align-items: end; grid-template-columns: minmax(0, 1fr) auto; }
+.compose-mapping > :not(:last-child, :nth-last-child(2)) { grid-column: 1 / -1; }
+.compose-mapping + .compose-mapping { border-top: 1px solid var(--line); padding-top: var(--space-3); }
+.compose-current > .button, .compose-mapping > .button, .compose-builder .compose-line:has(>label) > .button {
+  margin-bottom: calc((var(--control-lg) - var(--control)) / 2);
+}
+@container (min-width: 36rem) {
+  .compose-services, .compose-restart:has(input) { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .compose-ports { grid-template-columns: repeat(3, minmax(0, 1fr)) auto; }
+  .compose-ports > :not(:last-child, :nth-last-child(2)) { grid-column: auto; }
+  .compose-volumes { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+  .compose-volumes > :first-child { grid-column: 1; }
+  .compose-volumes > :nth-child(2) { grid-column: 2 / -1; }
+  .compose-volumes > :nth-child(3) { grid-column: 1; }
+}
+@container (min-width: 54rem) {
+  .compose-volumes { grid-template-columns: 1fr 1.5fr 1.5fr auto auto; }
+  .compose-mapping.compose-volumes > :nth-child(n) { grid-column: auto; }
+}
 .compose-switch{display:inline-flex;gap:var(--space-1)}
 .compose-switch [aria-pressed=true]{background:var(--selection);color:var(--ink);border-color:var(--focus)}
 .compose-code{min-width:0;border:1px solid var(--line);border-radius:var(--radius-md);overflow:hidden}
@@ -382,3 +444,14 @@
 }
 
 .container-form-fields { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+
+.compose-connections { display: grid; gap: var(--space-3); min-width: 0; }
+.compose-connections p { margin: 0; }
+.compose-connections fieldset { margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-md); padding: var(--space-3); }
+.compose-connections label:has(input[type=radio]) { display: flex; align-items: center; min-height: var(--control-lg); }
+.compose-connections fieldset > div { padding-block: var(--space-2); border-top: 1px solid var(--line); }
+.compose-connections fieldset > strong { display: block; margin-block: var(--space-2); }
+.compose-connections fieldset > div > p { margin-top: var(--space-1); color: var(--mute); }
+.compose-connections a { font-weight: 600; text-decoration: underline; }
+.compose-connections :is(input[type=checkbox], input[type=radio]) { flex-shrink: 0; }
+.compose-editor [tabindex="-1"] { scroll-margin-block: var(--space-5); min-width: 0; }

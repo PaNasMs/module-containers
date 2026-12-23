@@ -107,17 +107,71 @@ function AddName({
     </div>
   );
 }
+function RestartPolicy({
+  value,
+  write,
+}: {
+  value: unknown;
+  write: (next: string | undefined) => void;
+}) {
+  const current = String(value ?? "");
+  const retries = /^on-failure(?::([0-9]+))?$/.exec(current);
+  const policy = retries ? "on-failure" : current;
+  const options = ["no", "always", "unless-stopped", "on-failure"];
+  return (
+    <div className="compose-restart">
+      <label>
+        {t("restartPolicy")}
+        <select
+          value={policy}
+          onChange={(event) => write(event.target.value || undefined)}
+        >
+          <option value="">{t("restart.default")}</option>
+          {current && !options.includes(policy) && (
+            <option value={current}>{current}</option>
+          )}
+          {options.map((option) => (
+            <option key={option} value={option}>
+              {t("restart." + option)}
+            </option>
+          ))}
+        </select>
+      </label>
+      {retries && (
+        <label>
+          {t("restart.retries")}
+          <input
+            type="number"
+            min={0}
+            step={1}
+            placeholder={t("restart.unlimited")}
+            value={retries[1] ?? ""}
+            onChange={(event) => {
+              const count = event.target.value;
+              if (!count) write("on-failure");
+              else if (/^[0-9]+$/.test(count)) write("on-failure:" + count);
+            }}
+          />
+        </label>
+      )}
+    </div>
+  );
+}
+
 export function Builder({
   text,
+  images,
   parsed,
   change,
   code,
 }: {
   text: string;
+  images: string[];
   parsed: Model;
   change: (s: string) => void;
   code: () => void;
 }) {
+  const listId = useId();
   const services = parsed.model.services,
     names = Object.keys(services);
   const [selected, select] = useState(names[0] ?? ""),
@@ -127,7 +181,16 @@ export function Builder({
     base = ["services", name];
   function set(path: Path, value: unknown, original = text) {
     try {
-      const result = patchCompose(original, path, value);
+      let result = patchCompose(original, path, value);
+      // Removing an override can expose a non-default policy from a YAML merge.
+      if (
+        path.length === 3 &&
+        path[2] === "restart" &&
+        value === undefined &&
+        parseCompose(result).model.services[name]?.restart !== undefined
+      ) {
+        result = patchCompose(original, path, "no");
+      }
       change(result);
       report("");
       return true;
@@ -146,11 +209,14 @@ export function Builder({
   function group(key: string, body: () => React.ReactNode) {
     const path = [...base, key],
       val = svc[key];
+    const shared =
+      val !== undefined &&
+      (inherited(parsed, path) || isAlias(nodeAt(parsed, path)));
+    if (!shared && (key === "image" || key === "restart")) return body();
     return (
       <fieldset>
         <legend>{t("builder." + key)}</legend>
-        {val !== undefined &&
-        (inherited(parsed, path) || isAlias(nodeAt(parsed, path))) ? (
+        {shared ? (
           <Button onClick={() => set(path, val)}>{t("composeOverride")}</Button>
         ) : (
           body()
@@ -162,22 +228,35 @@ export function Builder({
     label: string,
     value: unknown,
     write: (s: string) => void,
-    secret = false,
+    suggestions?: string[],
   ) {
     return (
       <label>
         {t(label)}
         <input
-          type={secret ? "password" : "text"}
+          type="text"
+          list={suggestions?.length ? listId + label : undefined}
+          inputMode={
+            label === "hostPort" || label === "containerPort"
+              ? "numeric"
+              : undefined
+          }
           value={String(value ?? "")}
           onChange={(e) => write(e.target.value)}
         />
+        {suggestions?.length ? (
+          <datalist id={listId + label}>
+            {suggestions.map((value) => (
+              <option key={value} value={value} />
+            ))}
+          </datalist>
+        ) : null}
       </label>
     );
   }
   const advanced = <Button onClick={code}>{t("composeEditYaml")}</Button>;
-  const remove = (path: Path) => (
-    <Button title={t("remove")} onClick={() => set(path, undefined)}>
+  const remove = (path: Path, label = t("remove")) => (
+    <Button title={label} onClick={() => set(path, undefined)}>
       <Icon path={mdiDeleteOutline} />
     </Button>
   );
@@ -254,7 +333,7 @@ export function Builder({
               ? set([...p, k], v)
               : set(p, { ...value, [k]: v });
           return (
-            <div className="compose-line" key={i}>
+            <div className={"compose-mapping compose-" + key} key={i}>
               {key === "ports" ? (
                 <>
                   {field("hostPort", value.published, (v) =>
@@ -269,7 +348,14 @@ export function Builder({
                       value={value.protocol ?? "tcp"}
                       onChange={(e) => update("protocol", e.target.value)}
                     >
-                      {["tcp", "udp", "sctp"].map((x) => (
+                      {[
+                        ...new Set([
+                          "tcp",
+                          "udp",
+                          "sctp",
+                          value.protocol ?? "tcp",
+                        ]),
+                      ].map((x) => (
                         <option key={x}>{x}</option>
                       ))}
                     </select>
@@ -284,7 +370,9 @@ export function Builder({
                       onChange={(e) => update("type", e.target.value)}
                     >
                       {[...new Set([value.type, "bind", "volume"])].map((x) => (
-                        <option key={x}>{x}</option>
+                        <option key={x} value={x}>
+                          {["volume", "bind"].includes(x) ? t("mount." + x) : x}
+                        </option>
                       ))}
                     </select>
                   </label>
@@ -326,7 +414,13 @@ export function Builder({
                   </label>
                 </>
               )}
-              {remove(p)}
+              {remove(
+                p,
+                t(
+                  key === "ports" ? "composeRemovePort" : "composeRemoveMount",
+                  { row: String(i + 1) },
+                ),
+              )}
             </div>
           );
         })}
@@ -380,21 +474,24 @@ export function Builder({
   return (
     <div className="containers-form compose-builder">
       {error && <Notice error>{error}</Notice>}
-      <div className="compose-line">
-        <label>
-          {t("composeService")}
-          <select
-            value={name ?? ""}
-            onChange={(e) => {
-              select(e.target.value);
-              report("");
-            }}
-          >
-            {names.map((n) => (
-              <option key={n}>{n}</option>
-            ))}
-          </select>
-        </label>
+      <div className="compose-services">
+        <div className="compose-current">
+          <label>
+            {t("composeService")}
+            <select
+              value={name ?? ""}
+              onChange={(e) => {
+                select(e.target.value);
+                report("");
+              }}
+            >
+              {names.map((n) => (
+                <option key={n}>{n}</option>
+              ))}
+            </select>
+          </label>
+          {name && remove(base, t("composeRemoveService", { name }))}
+        </div>
         <AddName
           label={t("composeAddService")}
           add={(n) => {
@@ -403,12 +500,16 @@ export function Builder({
             return true;
           }}
         />
-        {name && remove(base)}
       </div>
       {name && typeof svc === "object" && (
         <>
           {group("image", () =>
-            field("image", svc.image, (v) => set([...base, "image"], v)),
+            field(
+              "image",
+              svc.image,
+              (v) => set([...base, "image"], v),
+              images,
+            ),
           )}
           {group("ports", () => mappings("ports"))}
           {group("volumes", () => mappings("volumes"))}
@@ -462,11 +563,12 @@ export function Builder({
               </>
             );
           })}
-          {group("restart", () =>
-            field("restartPolicy", svc.restart, (v) =>
-              set([...base, "restart"], v),
-            ),
-          )}
+          {group("restart", () => (
+            <RestartPolicy
+              value={svc.restart}
+              write={(v) => set([...base, "restart"], v)}
+            />
+          ))}
           <details>
             <summary>{t("composeAdvanced")}</summary>
             {group("depends_on", () =>
@@ -491,8 +593,11 @@ export function Builder({
                           ),
                       )
                     : advanced}
-                  {field("composeInterval", h.interval, (v) =>
-                    set([...base, "healthcheck", "interval"], v),
+                  {field(
+                    "composeInterval",
+                    h.interval,
+                    (v) => set([...base, "healthcheck", "interval"], v),
+                    ["5s", "10s", "30s", "1m", "5m"],
                   )}
                 </>
               );

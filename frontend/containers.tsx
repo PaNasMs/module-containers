@@ -1843,7 +1843,7 @@ function Page() {
             <ContainerPage key={detailID} id={detailID} view={loc.pathname.split("/")[4] || "details"} controls={controls} inventory={inventory} groups={groups} offline={!online}/>
           ) : tab==="projects" ? (
             loc.pathname.endsWith("/edit") || loc.pathname.endsWith("/create/new") ?
-            <ComposeEditor key={loc.pathname} name={loc.pathname.endsWith("/edit")?detailID:undefined} ready={ready && !(selectedProject && selectedProject.blocked)}/> :
+            <ComposeEditor images={[...new Set(inventory?.images.flatMap(i=>i.RepoTags??[]) ?? [])].sort()} key={loc.pathname} name={loc.pathname.endsWith("/edit")?detailID:undefined} ready={ready && !(selectedProject && selectedProject.blocked)}/> :
             <div className="container-collection container-inventory">
               {detailID ? <>
                 <Link to="/containers/projects">← {tr("projects")}</Link>

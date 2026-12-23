@@ -160,6 +160,8 @@ var searchRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_/-]*$`)
 var hashRE = regexp.MustCompile(`^(sha256:)?[a-f0-9]{12,64}$`)
 
 type Action struct {
+	Discover       bool              `json:"discover,omitempty"`
+	Reuse          []reuseBinding    `json:"reuse,omitempty"`
 	IfMissing      bool              `json:"ifMissing,omitempty"`
 	RetryID        string            `json:"retryId,omitempty"`
 	CPU            int               `json:"cpuPercent"`
@@ -375,7 +377,7 @@ func (e *Engine) Handler(allowed map[string]bool) http.Handler {
 			}
 			_, managedErr := os.Stat(filepath.Join(dir, "workspace.json"))
 			resolved, _ := json.Marshal(project.Config)
-			output(w, 200, map[string]any{"previous": project.Previous != nil, "pending": project.Pending, "compose": string(resolved), "source": project.Compose, "revision": revision, "env": project.Env, "directory": project.Directory, "workspace": managedErr == nil && !project.Form})
+			output(w, 200, map[string]any{"previous": project.Previous != nil, "pending": project.Pending, "compose": string(resolved), "source": project.Compose, "reuse": project.Reuse, "revision": revision, "env": project.Env, "directory": project.Directory, "workspace": managedErr == nil && !project.Form})
 		case r.URL.Path == "/project/check" && r.Method == "POST":
 			var a Action
 			if !decode(w, r, &a) {

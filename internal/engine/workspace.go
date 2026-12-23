@@ -21,9 +21,10 @@ import (
 )
 
 type projectDraft struct {
-	Compose   string `json:"compose"`
-	Env       string `json:"env"`
-	Directory string `json:"directory"`
+	Reuse     []reuseBinding `json:"reuse,omitempty"`
+	Compose   string         `json:"compose"`
+	Env       string         `json:"env"`
+	Directory string         `json:"directory"`
 }
 type workspaceRevision struct {
 	Storage storageSet `json:"storage,omitempty"`
@@ -53,9 +54,13 @@ type servicePlan struct {
 	Change string   `json:"change"`
 }
 type projectPlan struct {
-	ProjectID    string   `json:"projectId,omitempty"`
-	ContainerIDs []string `json:"containerIds,omitempty"`
-	Rollback     bool     `json:"rollback"`
+	Matches      []reuseMatch   `json:"matches,omitempty"`
+	Clients      []string       `json:"clients,omitempty"`
+	Reuse        []reuseBinding `json:"reuse,omitempty"`
+	Updated      []string       `json:"updated,omitempty"`
+	ProjectID    string         `json:"projectId,omitempty"`
+	ContainerIDs []string       `json:"containerIds,omitempty"`
+	Rollback     bool           `json:"rollback"`
 
 	Images   []planImage   `json:"images"`
 	Services []servicePlan `json:"services"`
@@ -64,11 +69,48 @@ type projectPlan struct {
 
 func fingerprint(v any) string { b, _ := json.Marshal(v); return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
+// Older engines expect a string here and must reject a workspace whose
+// resolved model depends on bindings they cannot enforce or round-trip.
+type boundSource struct {
+	Version int            `json:"version"`
+	YAML    string         `json:"yaml"`
+	Reuse   []reuseBinding `json:"reuse,omitempty"`
+}
+type workspaceFile struct {
+	savedWorkspace
+	Compose json.RawMessage `json:"compose"`
+}
+
+func saveWorkspace(path string, w savedWorkspace) error {
+	if len(w.Reuse) == 0 && (w.Previous == nil || len(w.Previous.Reuse) == 0) {
+		return atomic(path, w)
+	}
+	data, err := json.Marshal(boundSource{Version: 2, YAML: w.Compose, Reuse: w.Reuse})
+	if err != nil {
+		return err
+	}
+	w.Reuse = nil
+	return atomic(path, workspaceFile{w, data})
+}
+
 func readProject(dir string) (savedWorkspace, string, error) {
 	var w savedWorkspace
 	data, err := os.ReadFile(filepath.Join(dir, "workspace.json"))
 	if err == nil {
-		err = json.Unmarshal(data, &w)
+		var file workspaceFile
+		if err = json.Unmarshal(data, &file); err != nil {
+			return w, "", err
+		}
+		w = file.savedWorkspace
+		if len(file.Compose) > 0 && file.Compose[0] == '{' {
+			var src boundSource
+			if json.Unmarshal(file.Compose, &src) != nil || src.Version != 2 || src.YAML == "" || len(src.Reuse) == 0 && (w.Previous == nil || len(w.Previous.Reuse) == 0) {
+				return w, "", errors.New(msgProjectUnreadable)
+			}
+			w.Compose, w.Reuse = src.YAML, src.Reuse
+		} else if len(file.Compose) > 0 {
+			err = json.Unmarshal(file.Compose, &w.Compose)
+		}
 		if err == nil && w.ProjectID == "" && !w.Form {
 			replaceDollars(w.Config, "$$", "$")
 		}
@@ -162,7 +204,7 @@ func projectMembers(name, id, revision string, observed []Container) ([]string, 
 
 func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, projectPlan, error) {
 	var plan projectPlan
-	w := savedWorkspace{projectDraft: projectDraft{a.Compose, a.Env, a.Directory}}
+	w := savedWorkspace{projectDraft: projectDraft{Compose: a.Compose, Env: a.Env, Directory: a.Directory, Reuse: a.Reuse}}
 	if !nameRE.MatchString(a.Target) {
 		return w, plan, errors.New(msgProjectNameRule)
 	}
@@ -195,6 +237,9 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 		w.ImageIDs = restore.ImageIDs
 		w.Form = restore.Form
 		plan.Rollback = true
+	}
+	if w.Form && len(w.Reuse) > 0 {
+		return w, plan, errors.New(msgPlanChanged)
 	}
 	if err := checkSource(a.Compose, a.Env); err != nil {
 		return w, plan, err
@@ -257,6 +302,28 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 	// Compose config escapes literal dollars for reuse as input. Keep the resolved
 	// form values unescaped here and escape once when writing the runtime file.
 	replaceDollars(w.Config, "$$", "$")
+	discover := a.Discover && !a.Rollback && !w.Form
+	if discover || len(w.Reuse) > 0 {
+		candidates, err := e.runningCandidates(ctx, a.Target)
+		if err != nil {
+			return w, plan, err
+		}
+		if discover {
+			services, _ := w.Config["services"].(map[string]any)
+			plan.Matches = serviceMatches(services, candidates)
+			if len(services) > 0 && (len(plan.Matches) > 0 || len(w.Reuse) > 0) {
+				plan.Clients = slices.Sorted(maps.Keys(services))
+				return w, plan, nil
+			}
+		}
+		if len(w.Reuse) > 0 {
+			plan.Updated, err = applyReuse(w.Config, w.Reuse, candidates)
+			if err != nil {
+				return w, plan, err
+			}
+			plan.Reuse = w.Reuse
+		}
+	}
 	if err = validateCompose(w.Config, info.DockerRootDir, e.root); err != nil {
 		return w, plan, err
 	}
@@ -372,6 +439,7 @@ func (e *Engine) prepareProject(ctx context.Context, a Action) (savedWorkspace, 
 }
 
 func (e *Engine) applyProject(ctx context.Context, a Action) error {
+	a.Discover = false
 	e.stage(a.ID, "Validating Compose")
 	w, plan, err := e.prepareProject(ctx, a)
 	if err != nil {
@@ -424,7 +492,7 @@ func previousRevision(prior, next savedWorkspace) *workspaceRevision {
 	if prior.Pending || len(prior.ImageIDs) == 0 {
 		return prior.Previous
 	}
-	if prior.projectDraft == next.projectDraft && maps.Equal(prior.ImageIDs, next.ImageIDs) && fingerprint(prior.Config) == fingerprint(next.Config) {
+	if fingerprint(prior.projectDraft) == fingerprint(next.projectDraft) && maps.Equal(prior.ImageIDs, next.ImageIDs) && fingerprint(prior.Config) == fingerprint(next.Config) {
 		return prior.Previous
 	}
 	return &workspaceRevision{projectDraft: prior.projectDraft, ImageIDs: prior.ImageIDs, ConfigHash: fingerprint(prior.Config), Normalized: true, Storage: prior.Storage, Form: prior.Form}
@@ -447,6 +515,9 @@ func pinnedServices(services map[string]any, ids map[string]string) (map[string]
 	return pinned, nil
 }
 func (e *Engine) launchWorkspace(ctx context.Context, name string, w savedWorkspace) error {
+	if err := e.checkReuse(ctx, name, w.Reuse); err != nil {
+		return err
+	}
 	path := filepath.Join(e.root, "projects", name, "workspace.json")
 	if w.ProjectID == "" {
 		var id [16]byte
@@ -464,15 +535,18 @@ func (e *Engine) launchWorkspace(ctx context.Context, name string, w savedWorksp
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	if err := atomic(path, w); err != nil {
+	if err := saveWorkspace(path, w); err != nil {
 		return err
 	}
 	if err := e.compose(ctx, name, "up", "-d", "--wait", "--wait-timeout", "120"); err != nil {
 		return err
 	}
+	if err = e.checkReuse(ctx, name, w.Reuse); err != nil {
+		return err
+	}
 	w.Pending = false
 	w.CreationID = ""
-	if err := atomic(path, w); err != nil {
+	if err := saveWorkspace(path, w); err != nil {
 		return err
 	}
 	// The committed workspace supersedes any legacy marker, even if cleanup fails.

@@ -40,7 +40,7 @@ const (
 const msgReservedLabel = "The label %s is reserved for managed applications."
 const msgPlanChanged = "The deployment plan changed. Check the project again."
 
-var userMessages = []string{msgPlanChanged, msgReservedLabel, msgMissingVariables, msgStorageUnknown, msgStorageChanged, msgProjectChanged, msgIdentityConflict, msgProjectUnreadable, msgNameRule, msgProjectNameRule, msgBusy, msgProjectExists, msgExternalProject, msgImageReference, msgImageUnavailable, msgImageIncompatible, msgPortInUse, msgPortRepeated, msgPortMapping, msgBindAddress, msgWebPort, msgEnvFormat, msgEnvInvalid, msgMountPath, msgHostFolder, msgVolumeName, msgNetworkName}
+var userMessages = []string{msgReuseHealth, msgReuseGone, msgReuseConflict, msgPlanChanged, msgReservedLabel, msgMissingVariables, msgStorageUnknown, msgStorageChanged, msgProjectChanged, msgIdentityConflict, msgProjectUnreadable, msgNameRule, msgProjectNameRule, msgBusy, msgProjectExists, msgExternalProject, msgImageReference, msgImageUnavailable, msgImageIncompatible, msgPortInUse, msgPortRepeated, msgPortMapping, msgBindAddress, msgWebPort, msgEnvFormat, msgEnvInvalid, msgMountPath, msgHostFolder, msgVolumeName, msgNetworkName}
 
 // Problem is one issue the user can correct in the create form. Field is
 // name, image, ports (Index is the row), webPort or general.
