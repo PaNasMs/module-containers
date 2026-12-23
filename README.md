@@ -146,9 +146,10 @@ settings. Links with embedded credentials, query strings or fragments are reject
 
 **Check image** looks for a local copy. You can also choose a downloaded
 image directly, even when Docker Hub is offline. For a missing image, review
-the resolved tag and choose **Download image**. The download runs in Tasks.
-The form loads exposed ports, environment settings and volumes from the
-downloaded image and uses its local ID for creation.
+the resolved tag and choose **Download and configure** in the footer.
+The download runs in Tasks. The form opens the settings automatically once
+the image is ready. Review the ports, environment and volumes before choosing
+**Create and start**. The module uses the local image ID for creation.
 
 The form checks the name, image, port mappings, NAS port availability and the web
 interface port before it starts a background operation (`POST action/check`;

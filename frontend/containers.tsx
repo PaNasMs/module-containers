@@ -543,19 +543,10 @@ const imageDownloads = new Map<string, ImageDownload>();
 const errorStatus = (error: unknown) =>
   typeof error === "object" && error !== null && "status" in error ? error.status : undefined;
 
-function ContainerImageChoice({
-  images, selected, loading, listError, onRefresh, onSelect, onDirty, onSubmitting, invalid,
-}: {
-  images: State["images"];
-  selected: string;
-  loading: boolean;
-  listError?: string;
-  onRefresh: () => void;
-  onSelect: (id: string) => void;
-  onDirty?: (dirty: boolean) => void;
-  onSubmitting?: (busy: boolean) => void;
-  invalid: boolean;
-}) {
+function useImageChoice(state: ReturnType<typeof useStateData>, initial: string, invalid: boolean) {
+  const images = state.data?.images ?? [];
+  const [selected, setSelected] = useState(initial);
+  const detail = useImageConfig(selected);
   const [value, setValue] = useState(() => images.find(image => image.Id === selected)?.RepoTags?.find(tag => tag !== "<none>:<none>") || selected);
   const initialValue = useRef(value);
   const [resolution, setResolution] = useState<ImageResolution>();
@@ -593,16 +584,15 @@ function ContainerImageChoice({
     setReadResult(false);
     setBadReference(false);
     setError("");
-    onSelect(id);
-    onDirty?.(value !== initialValue.current);
+    setSelected(id);
   }
 
-  async function check(reference = value, completed = false, trigger?: HTMLButtonElement) {
+  async function check(reference = value, completed = false) {
     if (inFlight.current) return;
+    if (!completed || readResult) imageInput.current?.focus();
     if (/[?#]|@.*\//.test(reference)) {
       setError(tr("imagePrivateAddress"));
       setBadReference(true);
-      imageInput.current?.focus();
       return;
     }
     inFlight.current = true;
@@ -613,10 +603,9 @@ function ContainerImageChoice({
       const found = await api<ImageResolution>("images/resolve?image=" + encodeURIComponent(reference.trim()));
       if (!found?.reference || typeof found.reference !== "string") throw new Error(tr("imageCheckError"));
       if (found.id) {
-        if (trigger && document.activeElement === trigger) imageInput.current?.focus();
         setResolution(found);
         setReadResult(false);
-        onSelect(found.id);
+        setSelected(found.id);
         return;
       }
       if (completed) throw new Error(tr("imageDownloadedUnavailable"));
@@ -625,13 +614,13 @@ function ContainerImageChoice({
       if (pending) setAttempt(pending);
       else {
         const running = (cache.getQueryData<Job[]>(jobsKey) ?? []).find(job =>
-          job.action === "image.pull" && job.target === found.reference && ["queued", "running"].includes(job.status));
+          job.id !== attempt?.id && job.action === "image.pull" && job.target === found.reference && ["queued", "running"].includes(job.status));
         if (running) setAttempt({ id: running.id, reference: found.reference, accepted: true });
       }
     } catch (e) {
       setError((e as Error).message);
       setBadReference(errorStatus(e) === 400);
-      if (errorStatus(e) === 400 && trigger && document.activeElement === trigger) imageInput.current?.focus();
+      if (errorStatus(e) === 400) imageInput.current?.focus();
     } finally {
       setReading(false);
       inFlight.current = false;
@@ -643,7 +632,6 @@ function ContainerImageChoice({
     inFlight.current = true;
     imageInput.current?.focus();
     setSubmitting(true);
-    onSubmitting?.(true);
     setError("");
     imageDownloads.set(download.reference, download);
     setAttempt(download);
@@ -673,7 +661,6 @@ function ContainerImageChoice({
       void cache.invalidateQueries({ queryKey: jobsKey });
       void cache.invalidateQueries({ queryKey: ["containers", "image-download", download.id] });
       setSubmitting(false);
-      onSubmitting?.(false);
       inFlight.current = false;
     }
   }
@@ -701,9 +688,43 @@ function ContainerImageChoice({
 
   const busy = reading || submitting || !!attempt;
   const unknown = !!attempt && job.isError;
-  const canRepeat = unknown && !attempt.accepted && errorStatus(job.error) === 404;
+  const missingJob = unknown && errorStatus(job.error) === 404;
+  const expired = missingJob && attempt.accepted;
+  const canRepeat = missingJob && !attempt.accepted;
+  function clearAttempt() {
+    if (attempt && imageDownloads.get(attempt.reference)?.id === attempt.id) imageDownloads.delete(attempt.reference);
+    setAttempt(undefined);
+    setResolution(undefined);
+  }
   const retryResult = readResult && !selected ? resolution : undefined;
-  return <section className="container-image-choice">
+  function primary(): { label: string; run?: () => void } | null {
+    if (submitting || reading) return { label: "loading" };
+    if (attempt) {
+      if (expired) return {
+        label: "imageCheck",
+        run: job.isFetching ? undefined : () => {
+          clearAttempt();
+          void check(attempt.reference);
+        },
+      };
+      if (canRepeat) return { label: "imageRetryDownload", run: job.isFetching ? undefined : () => void download(attempt) };
+      if (unknown) return { label: "imageCheckDownload", run: job.isFetching ? undefined : () => void job.refetch() };
+      return { label: "imageDownloadBusy" };
+    }
+    if (selected) {
+      if (detail.isFetching || detail.isPending) return { label: "imageLoadingConfig" };
+      if (detail.isError) return { label: "retry", run: () => { imageInput.current?.focus(); void detail.refetch(); } };
+      return null;
+    }
+    if (retryResult) return { label: "retry", run: () => void check(retryResult.reference, true) };
+    if (resolution) return {
+      label: error ? "imageRetryDownload" : "imageDownload",
+      run: () => void download({ id: operationID(), reference: resolution.reference, accepted: false }),
+    };
+    return { label: "imageCheck", run: value.trim() ? () => void check() : undefined };
+  }
+
+  const field = <section className="container-image-choice">
     <ImagePicker
       value={value}
       inputRef={imageInput}
@@ -723,9 +744,9 @@ function ContainerImageChoice({
     </p>}
     <details className="container-image-local">
       <summary>{tr("imageBrowseLocal")}</summary>
-      {listError && <p role="status">{listError} <Button onClick={onRefresh}>{tr("refresh")}</Button></p>}
-      {loading && <p role="status">{tr("loading")}</p>}
-      {!loading && !listError && !images.length && <p>{tr("imageNoLocal")}</p>}
+      {state.error && <p role="status">{state.error.message} <Button onClick={() => void state.refetch()}>{tr("refresh")}</Button></p>}
+      {state.isPending && <p role="status">{tr("loading")}</p>}
+      {state.isSuccess && !images.length && <p>{tr("imageNoLocal")}</p>}
       {!!images.length && <label className="field">{tr("localImage")}
         <select value={selected} disabled={busy} onChange={(event) => {
           const image = images.find(item => item.Id === event.target.value);
@@ -741,31 +762,20 @@ function ContainerImageChoice({
     {!selected && resolution && !busy && !readResult && <p className="container-image-reference">{tr("imageNeedsDownload", { image: resolution.reference })}</p>}
     <div role="status">
       {reading && tr(readResult ? "imageLoadingConfig" : "imageCheckingLocal")}
-      {attempt && !submitting && (unknown ? tr("imageDownloadUnknown") : tr(job.data?.status === "queued" ? "imageQueued" : attempt.accepted || job.data ? "imageDownloading" : "imageCheckingDownload", { image: attempt.reference }))}
+      {attempt && !submitting && (expired ? tr("imageJobExpired") : unknown ? tr("imageDownloadUnknown") : tr(job.data?.status === "queued" ? "imageQueued" : attempt.accepted || job.data ? "imageDownloading" : "imageCheckingDownload", { image: attempt.reference }))}
     </div>
-    {attempt?.accepted && !submitting && <p className="container-image-reference muted">{tr("imageDownloadContinues")}</p>}
+    {attempt?.accepted && !expired && !submitting && <p className="container-image-reference muted">{tr("imageDownloadContinues")}</p>}
     {error && <p role="alert" className="error-text" id={invalid ? undefined : "container-image-choice-error"}>{error}</p>}
     <div className="container-image-choice-actions">
-      {!selected && !attempt && <Button
-        disabled={!value.trim()}
-        aria-disabled={reading || undefined}
-        onClick={(event) => {
-          if (reading) return;
-          if (retryResult) void check(retryResult.reference, true, event.currentTarget);
-          else if (resolution) void download({ id: operationID(), reference: resolution.reference, accepted: false });
-          else void check(value, false, event.currentTarget);
-        }}
-      >{tr(retryResult ? "retry" : resolution ? error ? "imageRetryDownload" : "imageDownload" : "imageCheck")}</Button>}
-      {unknown && !submitting && <Button disabled={job.isFetching} onClick={() => void job.refetch()}>{tr("imageCheckDownload")}</Button>}
-      {canRepeat && !submitting && <Button onClick={() => void download(attempt)}>{tr("imageRetryDownload")}</Button>}
+      {canRepeat && !submitting && <Button disabled={job.isFetching} onClick={() => void job.refetch()}>{tr("imageCheckDownload")}</Button>}
       {unknown && !submitting && <Button onClick={() => {
-        if (imageDownloads.get(attempt.reference)?.id === attempt.id) imageDownloads.delete(attempt.reference);
+        clearAttempt();
         imageInput.current?.focus();
-        setAttempt(undefined);
         change("");
       }}>{tr("imageChooseDifferent")}</Button>}
     </div>
   </section>;
+  return { selected, detail, field, primary: primary(), submitting, dirty: value !== initialValue.current };
 }
 // taken: the container port number the backend replaced because it is in use on the NAS (local hint, never sent).
 type PortDraft = {host:string;container:number;published:number;protocol:string;taken?:number};
@@ -775,18 +785,29 @@ const wirePort = ({host,container,published,protocol}:PortDraft) => ({host,conta
 type MountDraft = {source:string;target:string;readOnly:boolean};
 type LocalConfig = {id:string; platformCheck:PlatformCheck; ports:PortDraft[];environment:Record<string,string>;volumes:string[];addresses:string[]};
 type EditorSeed = {cpuPercent:number;memoryMiB:number;image:string; ports:PortDraft[]; environment:Record<string,string>; mounts:MountDraft[]; webPort:number; network:string};
+function useImageConfig(selected: string) {
+  // gcTime 0: proposed NAS ports reflect what is free when the form opens, not an earlier answer.
+  return useQuery({queryKey:["containers","image-config",selected],queryFn:()=>api<LocalConfig>("images/config?image="+encodeURIComponent(selected)),enabled:!!selected,retry:false,staleTime:Infinity,gcTime:0,refetchOnWindowFocus:false});
+}
+
+function LockedImageEditor({initial, onChange}: {initial: EditorSeed; onChange: (value: Action | null) => void}) {
+  const detail = useImageConfig(initial.image);
+  return <LocalImageEditor initial={initial} onChange={onChange} selected={initial.image} detail={detail} />;
+}
+
 function LocalImageEditor({
-  onChange, initial, imageLocked = !!initial, problems = [], onImageDirty, onImageSubmitting,
+  onChange, initial, selected, detail, imageField, problems = [],
 }: {
   onChange: (value: Action | null) => void;
   initial?: EditorSeed;
-  imageLocked?: boolean;
+  selected: string;
+  detail: ReturnType<typeof useImageConfig>;
+  imageField?: ReactNode;
   problems?: Problem[];
-  onImageDirty?: (dirty: boolean) => void;
-  onImageSubmitting?: (busy: boolean) => void;
 }) {
   const state=useStateData();
-  const [selected,setSelected]=useState(initial?.image ?? "");
+  const imageLocked = !imageField;
+  const settings = useRef<HTMLHeadingElement>(null);
   const [config,setConfig]=useState<LocalConfig|null>(null);
   const [ports,setPorts]=useState<PortDraft[]>([]);
   const [env,setEnv]=useState<{key:string;value:string}[]>([]);
@@ -797,8 +818,6 @@ function LocalImageEditor({
   const [web,setWeb]=useState(0);
   const [network,setNetwork]=useState("");
   const [folder,setFolder]=useState<number|null>(null);
-  // gcTime 0: proposed NAS ports reflect what is free when the form opens, not an earlier answer.
-  const detail=useQuery({queryKey:["containers","image-config",selected],queryFn:()=>api<LocalConfig>("images/config?image="+encodeURIComponent(selected)),enabled:!!selected,retry:false,staleTime:Infinity,gcTime:0,refetchOnWindowFocus:false});
   useEffect(()=>{
     if (!detail.data || detail.data.id!==selected || config?.id===selected) return;
     const seed=initial&&initial.image===selected?initial:undefined;
@@ -813,6 +832,13 @@ function LocalImageEditor({
   const probeKey=JSON.stringify(ports.map(p=>[p.host,p.container,p.published,p.protocol]));
   const [probe,setProbe]=useState<{key:string;rows:PortProbe[]}|null>(null);
   const loaded=!!config&&config.id===selected;
+  useEffect(() => {
+    if (!loaded || imageLocked || selected === initial?.image || !settings.current) return;
+    const dialog = settings.current.closest('[role="dialog"]');
+    if (!dialog?.contains(document.activeElement) || !document.activeElement?.closest(".container-image-choice")) return;
+    settings.current.focus();
+    settings.current.scrollIntoView({ block: "center" });
+  }, [loaded, selected, imageLocked, initial?.image]);
   useEffect(()=>{
     if(!loaded||!ports.length||ports.length>32)return;
     let cancelled=false;
@@ -841,27 +867,15 @@ function LocalImageEditor({
   return <>
     {imageLocked ? (
       <label className="field">{tr("localImage")}<select disabled value={selected}>{state.data?.images.map(image=><option key={image.Id} value={image.Id}>{image.RepoTags?.filter(t=>t!=="<none>:<none>").join(", ")||tr("untagged")}</option>)}</select></label>
-    ) : (
-      <ContainerImageChoice
-        images={state.data?.images ?? []}
-        selected={selected}
-        loading={state.isPending}
-        listError={state.error?.message}
-        onRefresh={() => void state.refetch()}
-        onSelect={setSelected}
-        onDirty={onImageDirty}
-        onSubmitting={onImageSubmitting}
-        invalid={problem("image").length > 0}
-      />
-    )}
+    ) : imageField}
     {problem("image").length>0&&<p className="error-text" id="container-image-error">{problem("image").map(p=>p.error).join(" ")}</p>}
     {imageLocked&&state.error&&<Notice error>{state.error.message}</Notice>}
     {detail.isFetching&&<p role="status">{tr("imageLoadingConfig")}</p>}
-    {detail.error&&<div><Notice error>{detail.error.message}</Notice><Button onClick={()=>void detail.refetch()}>{tr("retry")}</Button></div>}
+    {detail.error&&<div><Notice error>{detail.error.message}</Notice>{imageLocked&&<Button onClick={()=>void detail.refetch()}>{tr("retry")}</Button>}</div>}
     {config&&config.id===selected&&<>
       <PlatformStatus check={config.platformCheck}/>
 
-      <section className="containers-editor"><div className="containers-editor-heading"><h3>{tr("ports")}</h3><ActionIcon icon={mdiPlus} label={tr("addPort")} onClick={()=>setPorts([...ports,{host:"0.0.0.0",container:80,published:8080,protocol:"tcp"}])}/></div>
+      <section className="containers-editor"><div className="containers-editor-heading"><h3 ref={settings} tabIndex={-1}>{tr("ports")}</h3><ActionIcon icon={mdiPlus} label={tr("addPort")} onClick={()=>setPorts([...ports,{host:"0.0.0.0",container:80,published:8080,protocol:"tcp"}])}/></div>
         {!ports.length&&<p className="muted">{tr("noPorts")}</p>}
         {ports.length>0&&<div className="containers-port-row containers-column-head" aria-hidden="true">{["containerPort","hostPort","protocol","bindAddress"].map(k=><span key={k}>{tr(k)}</span>)}<span/></div>}
         {ports.map((p,i)=>{const failed=problem("ports",i),busy=failed.length?undefined:busyPort(i),note=failed.length||busy||p.taken!==undefined?"container-port-note-"+i:undefined;return <div className="containers-port-entry" key={i}><div className="containers-port-row">
@@ -944,17 +958,21 @@ function Create({
   const [image, setImage] = useState("");
   const [imageAction, setImageAction] = useState<Action|null>(null);
   const [busy, setBusy] = useState(false);
-  const [imageDirty, setImageDirty] = useState(false);
-  const [imageSubmitting, setImageSubmitting] = useState(false);
   const [error, setError] = useState("");
   const q = useQueryClient();
   const state = useStateData();
   const id = useRef(operationID());
-  const dirty = !!(target !== name || image || imageAction || imageDirty);
+  const choice = useImageChoice(state, editorSeed.current?.image ?? "", problems.some(p => p.field === "image"));
+  const imageSubmitting = choice.submitting;
+  const step = kind === "image" ? choice.primary : null;
+  const validName = /^[a-z][a-z0-9_-]{1,47}$/.test(target);
+  const dirty = !!(target !== name || image || imageAction || choice.dirty);
+  const canSubmit = kind === "pull" ? !!image.trim() && !image.endsWith(":") :
+    validName && (kind !== "image" || imageAction?.image === choice.selected);
   async function submit() {
     setError("");
     let a: Action = { action: kind + ".create", target };
-    if (kind === "image") { if (!imageAction || imageSubmitting) return; a = {...imageAction, target, retryId}; }
+    if (kind === "image") { if (!imageAction || imageAction.image !== choice.selected || imageSubmitting) return; a = {...imageAction, target, retryId}; }
     if (kind === "pull") a = { action: "image.pull", target: image, image };
     setBusy(true);
     try {
@@ -1007,10 +1025,10 @@ function Create({
             </Button>
             <Button
               className="primary"
-              onClick={() => void submit()}
-              disabled={(kind !== "pull" && !/^[a-z][a-z0-9_-]{1,47}$/.test(target)) || busy || imageSubmitting || (kind === "pull" && (!image.trim() || image.endsWith(":"))) || (kind === "image" && !imageAction)}
+              onClick={step ? step.run : () => void submit()}
+              disabled={busy || imageSubmitting || (step ? !step.run : !canSubmit)}
             >
-              {tr(kind === "pull" ? "pull" : "apply")}
+              {tr(step?.label ?? (kind === "image" ? "imageCreate" : kind === "pull" ? "pull" : "apply"))}
             </Button>
           </>
       }
@@ -1027,8 +1045,9 @@ function Create({
         <div className="containers-form">
           {kind !== "pull" && (
             <label className="field">
-              {tr("name")}
+              <span id="container-name-label">{tr("name")}</span>
               <input
+                aria-labelledby="container-name-label"
                 ref={nameInput}
                 value={target}
                 onChange={(e) => {
@@ -1040,8 +1059,10 @@ function Create({
                 placeholder="my-app"
                 autoFocus
                 aria-invalid={problems.some((p) => p.field === "name") || undefined}
-                aria-describedby={problems.some((p) => p.field === "name") ? "container-name-error" : undefined}
+                aria-describedby={problems.some((p) => p.field === "name") ? "container-name-error" : kind === "image" && !validName ? "container-name-hint" : undefined}
               />
+              {kind === "image" && !validName && !problems.some(p => p.field === "name") &&
+                <small id="container-name-hint">{tr("server.nameRule")}</small>}
               {problems.some((p) => p.field === "name") && (
                 <span className="error-text" id="container-name-error">
                   {problems.filter((p) => p.field === "name").map((p) => p.error).join(" ")}
@@ -1050,7 +1071,7 @@ function Create({
             </label>
           )}
           {kind === "pull" && <ImagePicker value={image} onChange={setImage} />}
-          {kind === "image" && <LocalImageEditor onChange={acceptImage.current} initial={editorSeed.current} imageLocked={false} problems={problems} onImageDirty={setImageDirty} onImageSubmitting={setImageSubmitting} />}
+          {kind === "image" && <LocalImageEditor onChange={acceptImage.current} initial={editorSeed.current} selected={choice.selected} detail={choice.detail} imageField={choice.field} problems={problems} />}
           {kind === "pull" && <p className="muted">{tr("imagePullHint")}</p>}
         </div>
     </Modal>
@@ -1386,7 +1407,7 @@ function ContainerConfiguration({container,offline}:{container:Container;offline
     {saved.data.pending&&<Notice error>{tr("pendingLaunch")}</Notice>}
     {saved.data.previous&&<Link to={`/containers/projects/${project}/edit`}>{tr("reviewPrevious")}</Link>}
     <fieldset className="container-form-fields" disabled={busy||!!attempt}>
-      <LocalImageEditor initial={initial} onChange={acceptDraft}/>
+      <LockedImageEditor initial={initial} onChange={acceptDraft}/>
     </fieldset>
     {review&&<section className="compose-plan">
       <h3>{tr("composePlan")}</h3>
