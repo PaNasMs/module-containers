@@ -331,6 +331,7 @@
   "imageQueued": "Download queued for {{image}}.",
   "imageDownloading": "Downloading {{image}}…",
   "imageCheckingDownload": "Checking the download request for {{image}}…",
+  "imageJobExpired": "The download is no longer in Tasks. Check whether the image is on the NAS.",
   "imageDownloadUnknown": "Download status is unavailable. Check again to see whether it started or finished.",
   "imageDownloadContinues": "Closing this form leaves the download running in Tasks.",
   "imageCheckDownload": "Check download status",

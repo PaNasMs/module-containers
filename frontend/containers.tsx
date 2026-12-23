@@ -614,7 +614,7 @@ function useImageChoice(state: ReturnType<typeof useStateData>, initial: string,
       if (pending) setAttempt(pending);
       else {
         const running = (cache.getQueryData<Job[]>(jobsKey) ?? []).find(job =>
-          job.action === "image.pull" && job.target === found.reference && ["queued", "running"].includes(job.status));
+          job.id !== attempt?.id && job.action === "image.pull" && job.target === found.reference && ["queued", "running"].includes(job.status));
         if (running) setAttempt({ id: running.id, reference: found.reference, accepted: true });
       }
     } catch (e) {
@@ -688,11 +688,25 @@ function useImageChoice(state: ReturnType<typeof useStateData>, initial: string,
 
   const busy = reading || submitting || !!attempt;
   const unknown = !!attempt && job.isError;
-  const canRepeat = unknown && !attempt.accepted && errorStatus(job.error) === 404;
+  const missingJob = unknown && errorStatus(job.error) === 404;
+  const expired = missingJob && attempt.accepted;
+  const canRepeat = missingJob && !attempt.accepted;
+  function clearAttempt() {
+    if (attempt && imageDownloads.get(attempt.reference)?.id === attempt.id) imageDownloads.delete(attempt.reference);
+    setAttempt(undefined);
+    setResolution(undefined);
+  }
   const retryResult = readResult && !selected ? resolution : undefined;
   function primary(): { label: string; run?: () => void } | null {
     if (submitting || reading) return { label: "loading" };
     if (attempt) {
+      if (expired) return {
+        label: "imageCheck",
+        run: job.isFetching ? undefined : () => {
+          clearAttempt();
+          void check(attempt.reference);
+        },
+      };
       if (canRepeat) return { label: "imageRetryDownload", run: job.isFetching ? undefined : () => void download(attempt) };
       if (unknown) return { label: "imageCheckDownload", run: job.isFetching ? undefined : () => void job.refetch() };
       return { label: "imageDownloadBusy" };
@@ -748,16 +762,15 @@ function useImageChoice(state: ReturnType<typeof useStateData>, initial: string,
     {!selected && resolution && !busy && !readResult && <p className="container-image-reference">{tr("imageNeedsDownload", { image: resolution.reference })}</p>}
     <div role="status">
       {reading && tr(readResult ? "imageLoadingConfig" : "imageCheckingLocal")}
-      {attempt && !submitting && (unknown ? tr("imageDownloadUnknown") : tr(job.data?.status === "queued" ? "imageQueued" : attempt.accepted || job.data ? "imageDownloading" : "imageCheckingDownload", { image: attempt.reference }))}
+      {attempt && !submitting && (expired ? tr("imageJobExpired") : unknown ? tr("imageDownloadUnknown") : tr(job.data?.status === "queued" ? "imageQueued" : attempt.accepted || job.data ? "imageDownloading" : "imageCheckingDownload", { image: attempt.reference }))}
     </div>
-    {attempt?.accepted && !submitting && <p className="container-image-reference muted">{tr("imageDownloadContinues")}</p>}
+    {attempt?.accepted && !expired && !submitting && <p className="container-image-reference muted">{tr("imageDownloadContinues")}</p>}
     {error && <p role="alert" className="error-text" id={invalid ? undefined : "container-image-choice-error"}>{error}</p>}
     <div className="container-image-choice-actions">
       {canRepeat && !submitting && <Button disabled={job.isFetching} onClick={() => void job.refetch()}>{tr("imageCheckDownload")}</Button>}
       {unknown && !submitting && <Button onClick={() => {
-        if (imageDownloads.get(attempt.reference)?.id === attempt.id) imageDownloads.delete(attempt.reference);
+        clearAttempt();
         imageInput.current?.focus();
-        setAttempt(undefined);
         change("");
       }}>{tr("imageChooseDifferent")}</Button>}
     </div>

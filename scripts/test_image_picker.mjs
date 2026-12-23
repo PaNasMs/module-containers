@@ -33,6 +33,7 @@ try {
     ["uk", "light", 768, "refused"],
     ["en", "light", 1440, "unknown-job"],
     ["ru", "light", 390, "expired-job"],
+    ["en", "dark", 390, "expired-local"],
     ["ru", "dark", 1024, "mongo"],
     ["uk", "light", 320, "config-retry"],
   ]) {
@@ -102,7 +103,7 @@ try {
         if (!id) return route.fulfill({ json: [] });
         assert.equal(id, pulls.at(-1)?.id);
         if (!jobsAvailable) return route.fulfill({ status: 503, json: { error: "Polling unavailable" } });
-        if (!downloadsAccepted || (scenario === "expired-job" && downloadsAccepted === 1)) return route.fulfill({ status: 404, json: { error: "Operation not found" } });
+        if (!downloadsAccepted || (scenario.startsWith("expired-") && downloadsAccepted === 1)) return route.fulfill({ status: 404, json: { error: "Operation not found" } });
         return route.fulfill({ json: {
           id, action: "image.pull", target: reference, status,
           ...(status === "failed" ? { error: "Registry temporarily unavailable" } : {}),
@@ -186,14 +187,20 @@ try {
         await expect(button(t.imageRetryDownload)).toHaveCount(0);
         jobsAvailable = true;
         await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", reference))).toBeVisible();
-      } else if (scenario === "expired-job") {
+      } else if (scenario.startsWith("expired-")) {
+        await expect(dialog.getByText(t.imageJobExpired)).toBeVisible();
         await expect(button(t.imageChooseDifferent)).toBeVisible();
-        await button(t.imageChooseDifferent).press("Enter");
-        await image.fill(input);
-        await image.press("Enter");
-        await button(t.imageDownload).press("Enter");
-        await expect.poll(() => downloadsAccepted).toBe(2);
-        assert.notEqual(pulls[0].id, pulls[1].id);
+        await expect(primary).toHaveText(t.imageCheck);
+        downloaded = scenario === "expired-local";
+        await primary.press("Enter");
+        await expect(image).toHaveValue(input);
+        if (!downloaded) {
+          await expect(primary).toHaveText(t.imageDownload);
+          assert.equal(pulls.length, 1);
+          await primary.press("Enter");
+          await expect.poll(() => downloadsAccepted).toBe(2);
+          assert.notEqual(pulls[0].id, pulls[1].id);
+        }
       } else if (scenario === "refused") {
         await expect(dialog.getByText(t.imageDownloading.replace("{{image}}", reference))).toBeVisible();
         status = "failed";
@@ -209,8 +216,10 @@ try {
         await expect.poll(() => downloadsAccepted).toBe(1);
         assert.equal(pulls[0].id, pulls[1].id, "retry after an unknown reply preserves the request ID");
       }
-      await expect(primary).toBeDisabled();
-      await expect(button(t.imageCreate)).toHaveCount(0);
+      if (!downloaded) {
+        await expect(primary).toBeDisabled();
+        await expect(button(t.imageCreate)).toHaveCount(0);
+      }
       downloaded = true;
       status = "succeeded";
     }
@@ -237,7 +246,7 @@ try {
     const isLocal = ["offline-local", "hub"].includes(scenario);
     assert.deepEqual(configReads, scenario === "config-retry" ? [remoteID, remoteID] : [isLocal ? localID : remoteID]);
     assert.equal(creates[0].image, isLocal ? localID : remoteID);
-    assert.equal(pulls.length, isLocal ? 0 : ["lost-reply", "mongo", "config-retry"].includes(scenario) ? 1 : 2);
+    assert.equal(pulls.length, isLocal ? 0 : ["lost-reply", "mongo", "config-retry", "expired-local"].includes(scenario) ? 1 : 2);
     assert.deepEqual(errors, []);
     console.log(`PASS ${lang}/${theme}/${width} ${scenario}`);
     await page.close();
